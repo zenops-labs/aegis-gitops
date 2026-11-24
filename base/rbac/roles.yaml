@@ -1,0 +1,63 @@
+# Per-namespace Roles. None of the three environment namespaces gets a grant in
+# another namespace, and none of them is bound to cluster-admin or to any
+# ClusterRole that writes cluster-scoped objects.
+#
+# Two roles, because two different people touch an environment:
+#   environment-deployer  the GitOps controller's identity in this namespace
+#   environment-viewer    read-only, for humans doing a drill
+---
+# The controller needs to create and own the resources in this namespace and
+# nothing else. Deliberately absent: escalate, bind, impersonate, and any write
+# to Role/RoleBinding. The controller already applies those from Git; granting
+# them would let a mistake in this repository edit its own RBAC, which is the
+# privilege-escalation path this role exists to close.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: environment-deployer
+rules:
+  - apiGroups: [""]
+    resources: [configmaps, services, serviceaccounts, pods]
+    verbs: [get, list, watch, create, patch, update, delete]
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [pods/log]
+    verbs: [get, list]
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [get, list, watch, create, patch, update, delete]
+  - apiGroups: [networking.k8s.io]
+    resources: [networkpolicies]
+    verbs: [get, list, watch]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [get, list, watch]
+  - apiGroups: [autoscaling]
+    resources: [horizontalpodautoscalers]
+    verbs: [get, list, watch]
+---
+# Read-only. No logs and no exec: exec into a container hands over that
+# container's credentials, and this role is for a person checking state, not
+# for operating a workload.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: environment-viewer
+rules:
+  - apiGroups: [""]
+    resources: [configmaps, services, serviceaccounts, pods]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [get, list, watch]
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [get, list, watch]
+  - apiGroups: [networking.k8s.io]
+    resources: [networkpolicies]
+    verbs: [get, list, watch]
+  - apiGroups: [autoscaling]
+    resources: [horizontalpodautoscalers]
+    verbs: [get, list, watch]

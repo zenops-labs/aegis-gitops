@@ -1,0 +1,36 @@
+# Bindings to groups, not to people. The controller's group membership is
+# granted in the cluster and not in this repository; that keeps identities out
+# of Git, and it keeps this repository from being able to grant itself access.
+#
+# The deployer is bound in prod-sim as well. ADR-0008 and the repository README
+# say promotion into prod-sim is deliberate: the controller holds the grant but
+# auto-sync is off, so a person decides when it is used. Withholding the grant
+# instead would mean a manual kubectl apply, which README rule 7 calls drift.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: environment-deployer
+subjects:
+  - kind: Group
+    name: aegis-platform:gitops
+    apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: Role
+  name: environment-deployer
+  apiGroup: rbac.authorization.k8s.io
+---
+# Everyone in the project may read every environment during the lab. In an
+# enterprise split this would be per-environment; here the point being
+# exercised is that a read in another namespace *can* be granted deliberately.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: environment-viewer
+subjects:
+  - kind: Group
+    name: aegis-lab:viewers
+    apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: Role
+  name: environment-viewer
+  apiGroup: rbac.authorization.k8s.io

@@ -1,0 +1,10 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Service accounts and per-namespace RBAC. Only Role/RoleBinding — a
+# ClusterRole or ClusterRoleBinding in this base would be the cross-namespace
+# grant these instructions forbid, so their absence is the control.
+resources:
+  - serviceaccounts.yaml
+  - roles.yaml
+  - rolebindings.yaml
