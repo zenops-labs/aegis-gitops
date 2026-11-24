@@ -34,6 +34,13 @@ spec:
     # here and the platform Applications read base/ from here. Any other source
     # would have to be added deliberately, in a reviewed change.
     - https://github.com/zenops-labs/aegis-gitops.git
+    # The lab-only in-cluster source (argocd/lab/git-daemon.yaml). It is listed
+    # because the repository is local-only and the GitHub remote has no Argo CD
+    # manifests yet, so the controller has nothing to fetch otherwise. Removing
+    # this line is the first step of moving the cluster onto the real remote,
+    # and doing so makes every Application fail to load until the remote has the
+    # manifests — which is the honest ordering to observe, not to hide.
+    - http://git-daemon.argocd.svc:9418/served.git
 
   destinations:
     # The three environment namespaces (ADR-0008), plus argocd itself for the
