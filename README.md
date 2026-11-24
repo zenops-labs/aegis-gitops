@@ -2,7 +2,7 @@
 
 The desired state of everything inside the cluster, reconciled from Git.
 
-**Status: scaffold only.** No manifests exist. No cluster exists yet.
+**Status: partial.** The three environment namespaces render with `kubectl kustomize overlays/<env>`; nothing has been applied and no cluster exists. What the manifests deliberately do not do is recorded in [`REMAINING_WORK.md`](REMAINING_WORK.md).
 
 ## Responsibility
 
@@ -15,18 +15,39 @@ The desired state of everything inside the cluster, reconciled from Git.
 
 After bootstrap, **no manual `kubectl apply` is part of delivery**. A manual apply is a debugging tool, and anything applied that way is drift.
 
-## Planned layout
+## Layout
 
 ```
-bootstrap/           one-time install of the GitOps controller and policy engine
-clusters/local/      the k3d cluster's applications
-clusters/eks-lab/    the future cloud cluster
-base/                shared manifests per service
-overlays/dev|staging|prod-sim/   the differences that matter: replicas, limits, digests, env
-platform/            policy, monitoring, secrets sync, priority classes
+base/                          what all three environments share
+  namespaces.yaml              the namespace and its Pod Security labels
+  network/                     default-deny plus DNS, telemetry and data allows
+  rbac/                        service accounts, per-namespace Roles and bindings
+  tenancy/                     ResourceQuota and LimitRange
+  workload/                    the reference workload: one Deployment, one Service
+overlays/dev|staging|prod-sim/ the differences that matter: namespace, quota, replicas, env
 ```
 
-Helm for third-party charts, Kustomize overlays for our own manifests. Pin every chart version and every image digest; never `latest`.
+`base/` is namespace-neutral: each overlay's `namespace:` field supplies the name,
+and Kustomize refuses to render an overlay that omits it. Overlays are plain
+Kustomize patches, not Helm values; a chart would add a templating layer nothing
+here needs.
+
+## Verification
+
+```bash
+for env in dev staging prod-sim; do kubectl kustomize "overlays/$env" >/dev/null; done
+ruby tools/verify-overlays.rb      # asserts the policy rules in the rendered output
+```
+
+`tools/verify-overlays.rb` checks the rules that fail silently: a default-deny with
+no allow rule, requests and limits on every container, a digest rather than a tag,
+liveness that does not touch a dependency, exactly one writer for `replicas`, and no
+`ClusterRole` or `LoadBalancer`. It uses `kubectl` and the Ruby that ships with macOS.
+
+`kubectl apply --dry-run=client -k` needs a reachable API server for discovery, so it
+is **not** part of this check and must not be reported as passing without one.
+
+Rendering is not deployment, and a render is not a reconcile. Record which one you did.
 
 ## Rules
 
@@ -46,17 +67,7 @@ Helm for third-party charts, Kustomize overlays for our own manifests. Pin every
 | `staging` | promotion target | yes | may promote |
 | `prod-sim` | production-like drills | no | read-only; promotion is deliberate |
 
-Three overlays on one cluster is soft isolation. See `aegis-project/docs/adr/0008-environment-isolation.md`.
-
-## Verification
-
-```bash
-# Not yet runnable. Once manifests exist:
-kubectl kustomize overlays/dev >/dev/null      # renders without error
-kubectl diff -k overlays/dev                    # shows intended drift only
-```
-
-Rendering is not deployment. Record which one you did.
+Three overlays on one cluster is soft isolation. See `aegis-project/docs/adr/0008-environment-isolation.md`. The auto-sync column describes intent, not configuration: no controller is installed (ADR-0005), so auto-sync exists nowhere yet.
 
 ## Canonical context
 
