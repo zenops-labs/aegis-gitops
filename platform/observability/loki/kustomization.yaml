@@ -1,0 +1,17 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - loki.yaml
+
+# Generated from loki-config.yaml so a config change changes the ConfigMap name
+# and the Deployment's checksum annotation, which is what actually restarts the
+# pod. A literal ConfigMap plus a hand-edited annotation is the step people
+# forget, and its failure mode is silent: config in Git, old config in memory.
+configMapGenerator:
+  - name: loki-config
+    files:
+      - loki-config.yaml
+    options:
+      labels:
+        app.kubernetes.io/name: loki

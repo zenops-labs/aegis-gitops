@@ -1,0 +1,65 @@
+auth_enabled: false
+
+server:
+  http_listen_port: 3100
+  log_level: info
+
+common:
+  instance_addr: 127.0.0.1
+  path_prefix: /loki
+  storage:
+    filesystem:
+      chunks_directory: /loki/chunks
+      rules_directory: /loki/rules
+  replication_factor: 1
+  ring:
+    kvstore:
+      store: inmemory
+
+schema_config:
+  configs:
+    - from: 2024-04-01
+      store: tsdb
+      object_store: filesystem
+      schema: v13
+      index:
+        prefix: index_
+        period: 24h
+
+limits_config:
+  # 24h is ADR-0010 decision 2. Loki's default is 744h (31 days) with no
+  # delete request; leaving that default on a laptop volume is how the volume
+  # fills silently three weeks later.
+  retention_period: 24h
+  ingestion_rate_mb: 8
+  ingestion_burst_size_mb: 16
+  # One stream per label combination. An unbounded stream count is the Loki
+  # equivalent of Prometheus cardinality: a service that puts a request id in
+  # a label creates a stream per request.
+  max_streams_per_user: 5000
+  max_entries_limit_per_query: 5000
+  reject_old_samples: true
+  reject_old_samples_max_age: 1h
+
+# Without this block `retention_period` is a comment, not a behaviour: Loki only
+# deletes old chunks when the compactor runs, and the compactor is not enabled by
+# default in single-binary mode.
+compactor:
+  working_directory: /loki/compactor
+  delete_request_store: filesystem
+  retention_enabled: true
+  compaction_interval: 10m
+
+ruler:
+  storage:
+    type: local
+    local:
+      directory: /loki/rules
+  rule_path: /loki/rules-temp
+  # No alerting rules live in Loki: the alert rules are in
+  # prometheus/rules/, so there is one evaluation engine and one place a
+  # reviewer checks.
+  alertmanager_url: http://alertmanager.aegis-platform.svc.cluster.local:9093
+
+analytics:
+  reporting_enabled: false
