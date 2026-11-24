@@ -1,0 +1,52 @@
+# Prometheus evaluating rules and delivering alerts.
+#
+# The second half is the one that is easy to forget: a rule can evaluate
+# perfectly and the notification still never arrives, because Prometheus cannot
+# reach Alertmanager. That failure is invisible in the Prometheus UI, which shows
+# the alert as firing.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-prometheus-alertmanager
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: prometheus
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: alertmanager
+      ports:
+        - protocol: TCP
+          port: 9093
+---
+# Prometheus's service discovery talks to the API server, so egress to the
+# Kubernetes API must survive default-deny or every target disappears and the
+# stack reports an empty but green cluster.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-kubernetes-api
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values: [prometheus, kube-state-metrics]
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: TCP
+          port: 6443
+    # The kubelet serves node and cAdvisor metrics on 10250.
+    - ports:
+        - protocol: TCP
+          port: 10250

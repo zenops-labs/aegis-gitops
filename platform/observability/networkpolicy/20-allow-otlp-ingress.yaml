@@ -1,0 +1,35 @@
+# OTLP ingress to the collector.
+#
+# The other half of base/network/20-allow-telemetry.yaml: that rule lets the
+# environment namespaces *send* to `otel-collector` on 4317/4318, this one lets
+# the collector *receive* from them. A pair is required because Kubernetes
+# NetworkPolicy is enforced on both ends; writing only one end is the mistake
+# that produces a silent packet drop with a policy that reads as if it allows
+# the traffic.
+#
+# The ports are numeric and identical to the egress rule, and the pod selector
+# matches the label the Service selects. verify-observability.sh asserts this
+# alignment against the rendered environment overlays so a rename on either
+# side is a build failure.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-ingress-otlp
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: otel-collector
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: In
+                values: [aegis-dev, aegis-staging, aegis-prod-sim]
+      ports:
+        - protocol: TCP
+          port: 4317
+        - protocol: TCP
+          port: 4318

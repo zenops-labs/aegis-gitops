@@ -1,0 +1,15 @@
+# Default deny in aegis-platform.
+#
+# The observability namespace holds every trace, every log line and every metric
+# in the system. It is the highest-value target in the cluster, so it starts
+# closed rather than open: a policy bug here should produce a missing dashboard,
+# not an exfiltration path.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
