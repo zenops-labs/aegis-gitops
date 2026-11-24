@@ -214,6 +214,13 @@ kind: Service
 metadata:
   name: otel'
 
+printf '\n== 8b. a sub-kustomization that loses its namespace ==\n'
+verify_case "drop namespace: from the networkpolicy kustomization" \
+  "platform/observability/networkpolicy/kustomization.yaml" \
+  'namespace: aegis-platform
+' \
+  ''
+
 printf '\n== 9. Pod Security Standards ==\n'
 verify_case "drop seccompProfile from Prometheus" \
   "platform/observability/prometheus/prometheus.yaml" \

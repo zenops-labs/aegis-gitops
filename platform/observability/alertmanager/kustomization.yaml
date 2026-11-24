@@ -1,6 +1,12 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
+# Stated here as well as in the parent so this directory can be applied on its
+# own. Without it, `kubectl apply -k platform/observability/networkpolicy` sends
+# namespace-scoped objects to `default`, which is not ours and has no quota or
+# default-deny policy — and the apply reports success while doing it.
+namespace: aegis-platform
+
 resources:
   - alertmanager.yaml
 

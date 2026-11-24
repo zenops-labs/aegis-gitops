@@ -430,7 +430,45 @@ workloads.each do |w|
   end
 end
 
-puts "\n== 8. the collector service name matches the network policy contract =="
+puts "\n== 8a. every namespace-scoped object carries a namespace =="
+# Found the hard way on a live cluster: applying a sub-kustomization that omitted
+# `namespace:` sent seven NetworkPolicies into `default`. The apply reported
+# success, `kubectl get` in the target namespace reported nothing, and the only
+# visible symptom was a policy that silently did not exist where it was needed.
+cluster_scoped = %w[Namespace ClusterRole ClusterRoleBinding CustomResourceDefinition
+                    PersistentVolume StorageClass]
+docs.each do |d|
+  next if cluster_scoped.include?(d["kind"])
+  ns = d.dig("metadata", "namespace")
+  if ns.to_s.empty?
+    fail!("#{d["kind"]}/#{name(d)} has no namespace, so applying it would land in `default`")
+  elsif ns != "aegis-platform"
+    fail!("#{d["kind"]}/#{name(d)} is in namespace #{ns}, expected aegis-platform")
+  else
+    ok!
+  end
+end
+
+# A sub-kustomization that relies on its parent for `namespace:` still applies
+# successfully on its own -- into `default`. The whole-stack render above cannot
+# see that, so each directory is also rendered by itself.
+%w[networkpolicy prometheus loki tempo grafana alertmanager collector].each do |sub|
+  dir = File.join(repo_root, "platform", "observability", sub)
+  raw = `kubectl kustomize #{dir} 2>/dev/null`
+  if !$?.success?
+    fail!("#{sub}: kustomize failed to render standalone")
+    next
+  end
+  wrong = YAML.load_stream(raw).compact
+    .reject { |d| cluster_scoped.include?(d["kind"]) }
+    .reject { |d| d.dig("metadata", "namespace") == "aegis-platform" }
+  if wrong.any?
+    fail!("#{sub} renders standalone without namespace: #{wrong.map { |d| "#{d['kind']}/#{name(d)}" }.join(', ')}")
+  else
+    ok!
+  end
+end
+
 # base/network/20-allow-telemetry.yaml allows egress to pods labelled
 # `app.kubernetes.io/name: otel-collector` in aegis-platform, on 4317/4318, at
 # service name `otel-collector`. That file lives in the environment overlays, so
