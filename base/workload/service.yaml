@@ -1,0 +1,19 @@
+# ClusterIP only. A LoadBalancer or NodePort would create a billable cloud
+# object and would pre-empt the ingress decision (ADR-0006, unaccepted), so this
+# type is not parameterised by the overlay: there is no environment in which it
+# should be anything else yet. Reach it with `kubectl port-forward`.
+apiVersion: v1
+kind: Service
+metadata:
+  name: aegis-api
+  labels:
+    app.kubernetes.io/name: aegis-api
+    app.kubernetes.io/component: api
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: aegis-api
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

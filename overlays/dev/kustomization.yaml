@@ -31,3 +31,22 @@ patches:
       - op: replace
         path: /spec/hard/requests.memory
         value: 3Gi
+  # Replicas: written here and only here. base/ leaves spec.replicas out, so
+  # there is exactly one writer for the field. When an HPA is added, delete
+  # this patch and set minReplicas/maxReplicas instead — the HPA then owns
+  # replicas and this overlay owns only the bounds.
+  - target:
+      kind: Deployment
+      name: aegis-api
+    patch: |-
+      - op: add
+        path: /spec/replicas
+        value: 1
+  # The environment name the workload reports.
+  - target:
+      kind: Deployment
+      name: aegis-api
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/env/0/value
+        value: dev

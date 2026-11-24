@@ -1,0 +1,112 @@
+# Reference workload. It exists so that the namespace policies have something
+# to act on and so that a reviewer can check the three rules that are easiest
+# to get wrong: requests and limits, a digest image, and the two probes.
+#
+# It is a placeholder for a real aegis-api build. The image digest below is a
+# deliberately obvious non-existent one and MUST be replaced by the digest that
+# CI publishes before this is deployed anywhere. Because it does not exist, the
+# pod will sit in ImagePullBackOff on a real cluster; that is honest, and it is
+# why this file is not presented as a running workload.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aegis-api
+  labels:
+    app.kubernetes.io/name: aegis-api
+    app.kubernetes.io/component: api
+spec:
+  # `replicas` is deliberately absent. The overlay sets it, and if an HPA is
+  # added the HPA owns the field and the overlay sets minReplicas/maxReplicas
+  # only. Two writers on one field is the bug this omission prevents.
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: aegis-api
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: aegis-api
+        app.kubernetes.io/component: api
+    spec:
+      # Pod-level hardening for PSS `restricted`. The image runs unprivileged;
+      # `runAsNonRoot` here also makes the kubelet refuse to start a container
+      # whose image would run as uid 0.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      # No Kubernetes API calls, so no token in the container.
+      automountServiceAccountToken: false
+      serviceAccountName: aegis-api
+      containers:
+        - name: api
+          image: PLACEHOLDER_REGISTRY/aegis-api@sha256:0000000000000000000000000000000000000000000000000000000000000000  # placeholder digest — replace with the published one
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          # Requests and limits on every container, so quota accounting and
+          # node scheduling both have real numbers. The limit is a small
+          # multiple of the request: a limit far above the request is a promise
+          # the node cannot keep.
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          # STARTUP: proves the process came up, checks nothing outside this
+          # container, so a slow dependency never triggers a restart.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 2
+            failureThreshold: 30
+          # READINESS reflects dependencies. It answers "should this pod receive
+          # traffic", and the right answer during a Postgres outage is "no".
+          # Failing readiness removes the pod from the Service endpoints and
+          # stops the traffic without restarting anything, so the service
+          # degrades instead of thrashing.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          # LIVENESS does NOT check dependencies. It only answers "is this
+          # process wedged and unable to recover without a restart". If it
+          # called the database, a database outage would fail the probe, the
+          # kubelet would restart every pod, and a recoverable degradation
+          # would become an outage that outlives the database's own recovery.
+          # Hence this hits a handler that never opens a connection to anything.
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          env:
+            - name: AEGIS_ENV
+              value: placeholder-env
+            # The endpoint fields are set by the overlay so the same manifest
+            # renders a different target per environment.
+            - name: AEGIS_PG_DSN
+              value: placeholder-dsn
+            - name: AEGIS_NATS_URL
+              value: placeholder-nats
+            - name: AEGIS_VALKEY_ADDR
+              value: placeholder-valkey
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://otel-collector.aegis-platform.svc.cluster.local:4317

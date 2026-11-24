@@ -8,3 +8,4 @@ resources:
   - network
   - rbac
   - tenancy
+  - workload
