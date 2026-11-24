@@ -1,0 +1,114 @@
+# Prometheus alerting rules for Argo CD sync state.
+#
+# This is a plain Prometheus rules file, not a PrometheusRule custom resource,
+# so it can be loaded by whichever Prometheus the observability task lands.
+# See README.md in this directory for the two ways to attach it.
+#
+# Every alert names its runbook (ADR-0010 point 4). The runbook is a stub in
+# this repository because the response has not been rehearsed yet; a runbook
+# that claims steps nobody has run is worse than an honest "not written".
+
+groups:
+  - name: argocd-sync
+    rules:
+      # The core ADR-0005 requirement. argocd_app_info is 1 per Application and
+      # carries the state in labels, so a failed sync is not a value change —
+      # it is a label change. Summing this gauge would always yield the number
+      # of Applications, so the expression selects by label instead.
+      #
+      # Which label pair means "the sync failed" is the whole question, and it
+      # was got wrong on the first attempt: `sync_status="Unknown"` is not a
+      # failure, it is "not yet evaluated". The honest signals are:
+      #
+      #   health_status="Degraded"  the Applied resources are unhealthy
+      #   health_status="Missing"   Git defines something the cluster lacks and
+      #                             Argo CD has not created it
+      #
+      # A sync *operation* that errored is counted by argocd_app_sync_total
+      # instead, in ArgoCdSyncOperationsFailing below. Two signals, two alerts,
+      # because they answer different questions: "is the cluster right?" and
+      # "did the attempt fail?"
+      - alert: ArgoCdAppUnhealthy
+        expr: |
+          max by (name, namespace, health_status, sync_status) (
+            argocd_app_info{health_status=~"Degraded|Missing"}
+          ) > 0
+        for: 5m
+        labels:
+          severity: warning
+          component: gitops
+        annotations:
+          summary: Argo CD application {{ $labels.name }} is {{ $labels.health_status }}
+          description: >-
+            Application {{ $labels.name }} in {{ $labels.namespace }} has
+            reported health {{ $labels.health_status }} for five minutes. The
+            cluster does not match Git, or what Git asked for does not run.
+          runbook_url: docs/runbooks/gitops-sync-failure.md
+
+      # A sync that ran and failed. This is the metric form of the red banner
+      # in the UI: argocd_app_sync_total counts completed operations and carries
+      # `phase`, so an increase in failed operations is a real event even if a
+      # retry then succeeds.
+      - alert: ArgoCdSyncOperationsFailing
+        expr: |
+          sum by (name, namespace) (
+            increase(argocd_app_sync_total{phase=~"Failed|Error"}[10m])
+          ) > 0
+        for: 0m
+        labels:
+          severity: warning
+          component: gitops
+        annotations:
+          summary: Argo CD sync operations are failing for {{ $labels.name }}
+          description: >-
+            At least one sync operation for {{ $labels.name }} failed in the
+            last ten minutes. Retries may still hide the error from the UI; the
+            counter does not.
+          runbook_url: docs/runbooks/gitops-sync-failure.md
+
+      # Drift that nobody has promoted. prod-sim is excluded because manual
+      # sync makes OutOfSync its normal resting state (see applicationset.yaml).
+      # The exclusion is by label — alert_on_drift — which the ApplicationSet
+      # sets to "false" only on prod-sim, so the rule and the ApplicationSet
+      # agree by construction rather than by a hard-coded name in two places.
+      #
+      # Two labels must be exported for this to work, and both are set in
+      # bootstrap/values.yaml under
+      # controller.metrics.applicationLabels: `alert_on_drift` and
+      # `environment`. Without them the match is empty and this alert silently
+      # never fires — which looks identical to a healthy cluster.
+      - alert: ArgoCdAppDrifted
+        expr: |
+          max by (name, environment) (
+            argocd_app_info{sync_status="OutOfSync", alert_on_drift="true"}
+          ) > 0
+        for: 15m
+        labels:
+          severity: info
+          component: gitops
+        annotations:
+          summary: Argo CD reports drift for {{ $labels.name }}
+          description: >-
+            {{ $labels.name }} has been OutOfSync for fifteen minutes with
+            auto-sync and self-heal enabled. Self-heal is not correcting it,
+            which usually means a resource Argo CD cannot apply: a webhook
+            rejecting it, or an immutable field.
+          runbook_url: docs/runbooks/gitops-sync-failure.md
+
+      # The controller not being scrapeable at all is the silent failure: with
+      # no samples, every alert above evaluates to no data and stays quiet.
+      - alert: ArgoCdMetricsAbsent
+        expr: |
+          absent(argocd_app_info) == 1
+        for: 10m
+        labels:
+          severity: critical
+          component: gitops
+        annotations:
+          summary: Argo CD metrics are not being scraped
+          description: >-
+            argocd_app_info has returned no series for ten minutes. Every
+            GitOps alert is blind while this is true. Check that Prometheus is
+            running and that it can reach
+            argocd-application-controller-metrics.argocd:8082.
+          runbook_url: docs/runbooks/gitops-sync-failure.md

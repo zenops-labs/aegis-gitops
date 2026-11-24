@@ -1,0 +1,187 @@
+# Argo CD Helm values for the one-cluster laboratory.
+#
+# This file is deliberately small. Every key below either bounds memory, closes
+# an exposure, or pins something the chart would otherwise leave mutable. If a
+# key stops doing one of those three things, delete it rather than keeping it
+# as history.
+#
+# Install (once, by hand, from aegis-infrastructure's bootstrap step):
+#   helm repo add argo https://argoproj.github.io/argo-helm
+#   helm upgrade --install argocd argo/argo-cd --version 10.19.0 \
+#     --namespace argocd --create-namespace \
+#     --values argocd/bootstrap/values.yaml
+#
+#   helm upgrade --install argocd argo/argo-cd --version 10.19.0 \
+#     --namespace argocd --create-namespace \
+#     --values argocd/bootstrap/values.yaml
+#
+# Everything after that install is owned by Git through argocd/root-app.yaml.
+
+# --- Components: what to expect -------------------------------------------
+#
+# ADR-0005 decision 1 names argocd-server, argocd-repo-server,
+# argocd-application-controller and argocd-redis. `dex` and `notifications` are
+# switched off below. The ApplicationSet controller is a fifth pod, kept on
+# purpose: the promotion model is an ApplicationSet, so it is load-bearing, not
+# optional. The point is that every remaining pod is required either for Git to
+# reach the cluster or for drift to be visible without a human.
+
+global:
+  # The chart defaults to argocd.example.com and uses it for the external URL
+  # in links and the redirect URI. There is no domain (R-018), and the UI is
+  # reached by port-forward, so this is a placeholder that must not resolve to
+  # anything.
+  domain: argocd.local.invalid
+
+  image:
+    # The chart renders `repository:tag` only — chart 10.19.0 has no digest
+    # field anywhere in its templates, so `digest:` here is silently ignored.
+    # A tag is therefore the only reference this chart can express, and a tag
+    # is mutable, which the repository rule forbids.
+    #
+    # The fix is not a secret and not a side channel: it is the tag/digest
+    # identity table in argocd/bootstrap/image-pins.yaml, enforced on the
+    # rendered output by tools/verify-argocd.sh. The pin is checked, not
+    # trusted. See docs/ARGO-CD_INSTALL.md §2.
+    tag: v3.6.2
+
+  # Cluster-wide NetworkPolicies per component. The chart does not create a
+  # default-deny; argocd/networkpolicy.yaml supplies one, because a deny rule
+  # written in the same release as the allows is reviewable in one place.
+  networkPolicy:
+    create: true
+    defaultDenyIngress: false
+
+crds:
+  install: true
+  # CRDs stay on uninstall. Deleting them would delete every Application,
+  # AppProject and ApplicationSet object in the cluster, which is a data-loss
+  # operation disguised as a helm uninstall.
+  keep: true
+
+# --- Authentication ------------------------------------------------------
+#
+# No Dex. This is a single-cluster lab with no identity provider; Dex would add
+# a pod and a config surface to serve nobody. The server's local `admin`
+# account is the only login, and its password is the chart-generated
+# `argocd-initial-admin-secret`, which is rotated after first login.
+dex:
+  enabled: false
+
+# Notifications controller off. Sync failure is surfaced through Prometheus
+# (see argocd/monitoring/) and Alertmanager, not through a second notification
+# path that would be a second place to check.
+notifications:
+  enabled: false
+
+# --- The four ADR-0005 components plus the ApplicationSet controller -----
+#
+# Requests are what the scheduler reserves; limits are what the pod may not
+# exceed. Limits here are roughly 2x the request rather than far above it,
+# because a limit five times the request is a promise the 7.9 GiB guest cannot
+# keep and turns a memory leak into a node-level OOM that kills unrelated pods.
+
+controller:
+  replicas: 1
+  resources:
+    requests:
+      cpu: 50m
+      memory: 192Mi
+    limits:
+      cpu: 500m
+      memory: 384Mi
+  metrics:
+    # The whole reason this is enabled: argocd_app_info carries sync_status
+    # and health_status, so a failed sync is a time series and not a colour
+    # on a screen. ADR-0005 decision 4 requires exactly this.
+    enabled: true
+    applicationLabels:
+      # Exports Application labels as labels on argocd_app_labels and on
+      # argocd_app_info. Two labels, both with a bounded value set, because
+      # every distinct value becomes a new time series and the Prometheus here
+      # keeps six hours (ADR-0010).
+      #
+      #   environment      dev | staging | prod-sim. Set by the ApplicationSet.
+      #   alert_on_drift   true | false. "false" only for prod-sim, whose
+      #                    manual sync makes OutOfSync its resting state. The
+      #                    drift alert selects on this, so the rule and the
+      #                    ApplicationSet cannot disagree.
+      enabled: true
+      labels:
+        - environment
+        - alert_on_drift
+  serviceAccount:
+    # The controller needs the API. A token is unavoidable here; it is stated
+    # rather than left implicit.
+    automountServiceAccountToken: true
+
+repoServer:
+  replicas: 1
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+  # Manifest generation is the most CPU- and memory-hungry part of a sync.
+  # Two parallel requests is enough for three environments; more would let one
+  # bad sync exhaust the limit and take the repo server down for all of them.
+  parallelismLimit: 2
+
+server:
+  replicas: 1
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 300m
+      memory: 256Mi
+  metrics:
+    enabled: true
+  service:
+    # ClusterIP only. No Ingress (ADR-0006 unaccepted), no LoadBalancer (a
+    # billable cloud object). Reach the UI and CLI with
+    # `kubectl port-forward -n argocd svc/argocd-server 8080:443`.
+    type: ClusterIP
+
+applicationSet:
+  replicas: 1
+  resources:
+    requests:
+      cpu: 25m
+      memory: 64Mi
+    limits:
+      cpu: 200m
+      memory: 128Mi
+  metrics:
+    enabled: true
+
+redisSecretInit:
+  # A pre-install/pre-upgrade hook Job that generates the Redis password and
+  # then deletes itself. It is not a workload, but it runs an Argo CD image and
+  # is excluded from nothing: it gets requests and limits like every other
+  # container. Must be set, because the chart renders no `resources:` block
+  # when this is empty and the pod would run BestEffort.
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      cpu: 100m
+      memory: 64Mi
+
+redis:
+  # No persistence. Redis here is a cache of cluster state and manifest
+  # results; Argo CD rebuilds it from Git and the API server after a restart.
+  # A PVC would be a billable object on EKS and a second source of truth here.
+  resources:
+    requests:
+      cpu: 25m
+      memory: 64Mi
+    limits:
+      cpu: 200m
+      memory: 128Mi
+  metrics:
+    enabled: true

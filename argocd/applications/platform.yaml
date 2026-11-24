@@ -1,0 +1,56 @@
+# The platform components, each as its own Application.
+#
+# Why separate Applications rather than one big one:
+#
+# - One Application per component means the health of Cilium is not conflated
+#   with the health of Prometheus. A single Application goes red for any reason
+#   and tells you nothing about which component.
+# - Each can carry its own sync wave, so the ordering constraint (a CNI before
+#   anything that needs an IP; a metrics server before anything that needs a
+#   ServiceMonitor) is expressed once, here.
+# - Each can be pruned or disabled independently while it is being debugged,
+#   without taking the rest with it.
+#
+# This file currently declares NO Applications, and that is the correct state
+# rather than an omission. Every platform component — Cilium (ADR-0009),
+# Prometheus/Loki/Tempo/Grafana (ADR-0010), and policy (ADR-0007, unaccepted) —
+# is being written by another workstream in this same narrow cluster. Declaring
+# an Application for a path that does not exist yet produces an `OutOfSync`
+# error that says nothing true; declaring one for a path another workstream is
+# about to create hands two writers the same objects, which is exactly the
+# FailOnSharedResource failure this repository is built to prevent.
+#
+# So this file is the designated place, and it stays empty until the manifests
+# land. When one lands, add its Application here with the next sync wave.
+#
+# The wave convention, fixed now so the first one to land does not invent it:
+#
+#   wave 0   CNI (Cilium). Special case, see below — not a normal Application.
+#   wave 1   metrics backend and the policy engine, because everything later
+#            is observed or governed by them
+#   wave 2   log and trace backends, and the OTel collector they receive from
+#   wave 3   query surfaces (Grafana) and the sync-failure alert, which needs
+#            the metrics backend from wave 1 to exist
+#   wave 4   application workloads. These are NOT in this file; the
+#            ApplicationSet generates them from overlays/.
+#
+# Wave numbers affect creation order, not steady state. A wave does nothing to
+# the ordering of a later sync of an already-created Application.
+#
+# --- Why the CNI is not a GitOps Application ---------------------------
+#
+# Reconciling Cilium from Argo CD puts the controller's own network under the
+# controller's management. A bad Cilium sync removes the packet path that the
+# controller and its repo-server use to reach the API server and Git, so the
+# change cannot be rolled back by the mechanism that made it. Cilium is
+# therefore installed and upgraded by a deliberate step (its own task), and
+# Argo CD is told to ignore it. This is a documented exception to "Git is the
+# only source of deployed state", scoped to one component, and it is why
+# ADR-0005's consequences section calls the controller a thing that is
+# bootstrapped once and then owns *its own* desired state.
+
+apiVersion: v1
+kind: List
+metadata:
+  name: platform-applications
+items: []

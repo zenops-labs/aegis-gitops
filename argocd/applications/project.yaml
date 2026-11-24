@@ -1,0 +1,88 @@
+# AppProject — the boundary Argo CD is allowed to work inside.
+#
+# Without a project, every Application belongs to `default`, which permits
+# every source repository, every destination namespace and every cluster-scoped
+# kind. A controller that can create a ClusterRoleBinding is cluster-admin with
+# a Git remote attached, so the project is the control that limits the blast
+# radius of a mistake in this repository from "the cluster" to "these
+# namespaces and these kinds".
+#
+# Projects are enforced by the controller, not by admission. That distinction
+# matters: a project stops Argo CD acting, and does nothing about a human with
+# kubectl. Node-level Policy or Kyverno is the answer to that and is absent.
+
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: aegis
+  namespace: argocd
+  labels:
+    project: aegis
+    owner: platform
+  annotations:
+    # Argo CD cannot delete a namespace that still holds resources, and a
+    # pruned Application that owns a namespace will hang. Saying so here stops
+    # the next reader from debugging it from scratch.
+    aegis.io/note: >-
+      Pruning a namespace-owning Application leaves the namespace in Terminating
+      until its resources are gone. Delete the Application, not the namespace.
+spec:
+  description: Project Aegis application and platform state
+
+  sourceRepos:
+    # Only this repository. The git directory generator reads overlays from
+    # here and the platform Applications read base/ from here. Any other source
+    # would have to be added deliberately, in a reviewed change.
+    - https://github.com/zenops-labs/aegis-gitops.git
+
+  destinations:
+    # The three environment namespaces (ADR-0008), plus argocd itself for the
+    # Application objects the root Application declares, plus the platform
+    # namespaces that the platform Applications own.
+    - server: https://kubernetes.default.svc
+      namespace: aegis-dev
+    - server: https://kubernetes.default.svc
+      namespace: aegis-staging
+    - server: https://kubernetes.default.svc
+      namespace: aegis-prod-sim
+    - server: https://kubernetes.default.svc
+      namespace: aegis-platform
+    - server: https://kubernetes.default.svc
+      namespace: aegis-data
+    - server: https://kubernetes.default.svc
+      namespace: argocd
+
+  # Cluster-scoped kinds are allowed only for the one kind the workloads
+  # create: a Namespace per overlay. With this list present, every other
+  # cluster-scoped kind is denied, including ClusterRole and
+  # ClusterRoleBinding, which is the property that keeps Argo CD from
+  # escalating itself by syncing its own RBAC.
+  clusterResourceWhitelist:
+    - group: ""
+      kind: Namespace
+
+  # Namespaced kinds a workload must never create. Argo CD refuses the sync
+  # rather than a policy engine refusing the pod, so the failure happens before
+  # anything is applied.
+  #
+  # A PVC is a billable EBS volume on EKS and a second source of truth here.
+  #
+  # Service type=LoadBalancer and Ingress are absent from every manifest and
+  # asserted absent by tools/verify-overlays.rb; the project cannot express
+  # "no LoadBalancer" because the field that distinguishes it is spec.type,
+  # not the kind. Recorded so a reader does not assume this list covers them.
+  namespaceResourceBlacklist:
+    - group: ""
+      kind: PersistentVolumeClaim
+
+  roles:
+    - name: read-only
+      description: >-
+        Drift inspection without write access. ADR-0005 decision 5 requires
+        that a participant can see drift without cluster-admin.
+      policies:
+        - p, proj:aegis:read-only, applications, get, aegis/*, allow
+        - p, proj:aegis:read-only, applications, list, aegis/*, allow
+        - p, proj:aegis:read-only, logs, get, aegis/*, allow
+        - p, proj:aegis:read-only, projects, get, aegis/*, allow
+      groups: []

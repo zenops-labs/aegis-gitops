@@ -1,0 +1,152 @@
+# NetworkPolicy for the argocd namespace.
+#
+# The chart already creates per-component ingress rules (global.networkPolicy.
+# create: true in bootstrap/values.yaml). What it does not create is a
+# namespace-wide deny, and its metrics rules admit every namespace, which makes
+# the metrics port an open door. Those two rules are replaced here.
+#
+# Egress is default-denied as well. The chart has no egress policy at all, so
+# without this every Argo CD pod could reach anything in the cluster and any
+# address on the internet through the pod CIDR.
+#
+# This file is the single readable description of what Argo CD may talk to. If a
+# sync suddenly fails with a DNS or Git timeout, read this file first.
+
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  labels:
+    app.kubernetes.io/part-of: argocd
+spec:
+  # Empty selector = every pod in the namespace. Both directions, because the
+  # combination of "no egress rule" and "no default deny" means unrestricted.
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+
+---
+# Argo CD must resolve `github.com` (this repository's source) and the in-
+# cluster service names. CoreDNS runs in kube-system, which is not ours to
+# label, so this rule is a namespace exception on port 53 only.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-dns
+  labels:
+    app.kubernetes.io/part-of: argocd
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+
+---
+# The one egress hole that matters, and it is deliberate: HTTPS to fetch Git
+# and Helm charts. A NetworkPolicy rule can only filter by address block, not by
+# hostname, so this admits any TCP/443 destination. That is weaker than a
+# hostname allow-list and is stated rather than implied. Closing it properly
+# needs either a fixed set of Git host IPs or an egress proxy (Cilium FQDN
+# policy would do it, and Cilium is installed — see the note below).
+#
+# NOTE: with Cilium in kube-proxy-replacement mode this rule can be narrowed to
+# `toFQDNs` for github.com. That is not done here because the policy would then
+# depend on Cilium being the dataplane, and this repository renders for any
+# CNI. Recorded as a follow-up, not silently assumed.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-git-and-https
+  labels:
+    app.kubernetes.io/part-of: argocd
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - ports:
+        - protocol: TCP
+          port: 443
+
+---
+# Cluster API access. Not 443: the k3d/kube-apiserver endpoint is the service
+# address, and on EKS it is 443 to the control plane ENIs. Both are allowed by
+# admitting the API server's own host addresses rather than guessing a port. On
+# k3d the API server is a Service in kube-system listening on 6443.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-kubernetes-api
+  labels:
+    app.kubernetes.io/part-of: argocd
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: TCP
+          port: 6443
+        - protocol: TCP
+          port: 443
+
+---
+# Replace the chart's metrics rule, which admits `namespaceSelector: {}` — the
+# whole cluster. Prometheus runs in aegis-platform; nothing else needs to read
+# Argo CD's metrics. Also replace the rule for the application controller: it
+# only needs to be scraped, and the chart's version gets that right, so this
+# rule exists to be the single place the port is described.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-metrics-from-aegis-platform
+  labels:
+    app.kubernetes.io/part-of: argocd
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values:
+          - argocd-application-controller
+          - argocd-server
+          - argocd-repo-server
+          - argocd-applicationset-controller
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: aegis-platform
+      ports:
+        - protocol: TCP
+          port: 8082
+        - protocol: TCP
+          port: 8083
+        - protocol: TCP
+          port: 8084
+
+---
+# The UI and CLI are reached by port-forward, so the only ingress the server
+# needs is from the port-forward, which arrives from the node's network
+# namespace and is not addressable by a policy selector. Rather than pretend,
+# the server's ingress is left to the chart's own `ingress: [{}]` rule and this
+# comment records why: with no Ingress and no LoadBalancer (ADR-0006), a
+# port-forward is an authenticated kubectl session, not a network path that a
+# policy can describe.
