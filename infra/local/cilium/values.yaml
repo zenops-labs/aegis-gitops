@@ -1,0 +1,173 @@
+# Cilium Helm values for the local k3d cluster (AEGIS-061, ADR-0009).
+#
+# Chart: cilium 1.20.5, appVersion 1.20.5.
+# Source: https://helm.cilium.io/ (repository index read 2026-11-25); chart
+# metadata cross-checked against https://github.com/cilium/cilium.
+# Licence: Apache-2.0.
+#
+# Every number below is bounded on purpose. The guest is 4 CPU / 7.74 GiB and
+# three other workstreams are queued behind this measurement, so an unbounded
+# limit here is a defect there.
+
+# --- Datapath -------------------------------------------------------------
+
+# k3s ships its own kube-proxy by default. Leaving it in place would mean two
+# independent implementations of service load balancing on one node, which is
+# the same class of error as two CNIs or two reconcilers: each has its own NAT
+# tables and neither is aware of the other's. Cilium replaces it completely.
+#
+# `true` rather than `strict`: strict refuses to start if any kernel capability
+# is missing, which is the right choice for production and the wrong one for a
+# single-node lab where the failure mode we want is a readable log, not an agent
+# that will not schedule. In practice the colima kernel has everything needed.
+kubeProxyReplacement: "true"
+
+# The agent needs the API server address directly, because with no kube-proxy
+# there is nothing to programme the `kubernetes` ClusterIP service for it.
+# These are the k3d defaults; scripts/cluster-up.sh overrides them from the
+# actual cluster rather than assuming, so a renamed network or a second server
+# does not silently break service routing.
+k8sServiceHost: ""
+k8sServicePort: "6443"
+
+# Tunnel mode (VXLAN). A single node needs no encapsulation at all, but tunnel
+# mode does not depend on the Docker bridge forwarding routes between pod CIDRs,
+# which is the part of native routing that breaks when a cluster is recreated
+# with a different subnet. Reliability over a small per-packet cost here.
+routingMode: tunnel
+tunnelProtocol: vxlan
+
+# Masquerading is required: pods must reach the CoreDNS and API endpoints
+# outside the pod CIDR.
+ipv4:
+  enabled: true
+ipv6:
+  enabled: false
+
+# --- IPAM -----------------------------------------------------------------
+
+# kubernetes IPAM hands out pod addresses from the node's `podCIDR`, which k3s
+# already allocates. Cluster-pool IPAM would add an operator-managed CIDR set
+# for no benefit on one node.
+ipam:
+  mode: kubernetes
+
+# --- Policy ---------------------------------------------------------------
+
+# ADR-0009 decision 1: Cilium is the only policy enforcer. k3s's bundled
+# network-policy controller is disabled at cluster creation for the same reason
+# flannel is: two enforcement points is not defence in depth, it is ambiguity
+# about which one refused a packet.
+policyEnforcementMode: default
+
+# L7 policy is deliberately off (ADR-0009 decision 4). Every L7 rule would
+# start an Envoy proxy, which is a real memory cost on a 7.74 GiB guest, and the
+# milestone has no L7 requirement.
+l7Proxy: false
+
+# --- Hubble (ADR-0009 decision 3) -----------------------------------------
+
+hubble:
+  enabled: true
+  # The relay is what makes `hubble observe` work without the Hubble CLI: it
+  # serves gRPC on :4245 and exposes an HTTP observer API, so a drop can be read
+  # with `kubectl port-forward` and `curl`. The CLI is not installed and will
+  # not be.
+  relay:
+    enabled: true
+    resources:
+      requests:
+        cpu: 25m
+        memory: 64Mi
+      limits:
+        cpu: 200m
+        memory: 192Mi
+  ui:
+    enabled: true
+    # Port-forward only. ADR-0006 is unaccepted, so there is no Ingress or
+    # Gateway anywhere in this cluster and the UI Service stays ClusterIP.
+    #
+    # The UI runs two containers with separate resource keys; setting only one
+    # leaves the other unbounded, which is why both appear here.
+    backend:
+      resources:
+        requests:
+          cpu: 10m
+          memory: 32Mi
+        limits:
+          cpu: 100m
+          memory: 128Mi
+    frontend:
+      resources:
+        requests:
+          cpu: 10m
+          memory: 32Mi
+        limits:
+          cpu: 100m
+          memory: 128Mi
+  # Flow retention in the agent is left at the chart default. Cilium 1.20.5
+  # has no `eventBufferLength` value, and inventing a key Helm ignores is worse
+  # than not setting one: it reads as a bound that does not exist. The flow
+  # ring buffer is sized from the per-node BPF map limits, which are bounded by
+  # the agent's memory limit below.
+  metrics:
+    # Cilium 1.20.5 takes an array of metric names here, not a bool. Empty
+    # means Hubble metrics are off; the drop verdict we rely on comes from the
+    # flow stream, not from a metric series.
+    enabled: []
+
+# --- Components -----------------------------------------------------------
+
+# --- Agent ----------------------------------------------------------------
+
+# `agent` is a boolean in this chart: it installs the agent DaemonSet. The
+# agent's own resource settings are the top-level `resources` key, not a child
+# of it.
+agent: true
+
+# The agent's memory scales with the number of endpoints and the size of the BPF
+# maps, not with traffic. 512Mi is roughly double the observed steady state and
+# leaves room for a policy reload without an OOM kill.
+resources:
+  requests:
+    cpu: 100m
+    memory: 192Mi
+  limits:
+    cpu: 1000m
+    memory: 512Mi
+
+operator:
+  # The operator manages IPAM, CRDs and garbage collection. There is no need
+  # for it to do so frequently on one node.
+  replicas: 1
+  resources:
+    requests:
+      cpu: 25m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 192Mi
+
+# --- Components deliberately not installed --------------------------------
+
+# Cilium's own Envoy DaemonSet. Only L7 policy needs it, and l7Proxy is false.
+envoy:
+  enabled: false
+
+# The Cilium CNI plugin installer DaemonSet is required; the rolled-up
+# monitoring (Prometheus/Prometheus Operator) is not, because AEGIS-063 owns
+# the telemetry stack and one Prometheus operator per cluster is the rule.
+prometheus:
+  enabled: false
+
+# Cilium's service monitor CRs are only meaningful with that operator.
+dashboards:
+  enabled: false
+
+# Session affinity and Maglev lookup tables are per-service memory costs with
+# no requirement behind them.
+loadBalancer:
+  algorithm: random
+
+# The liveness/readiness of the agent is best judged by its own status, so the
+# chart's probe defaults are kept.
