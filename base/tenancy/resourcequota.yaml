@@ -1,0 +1,25 @@
+# Per-environment quota. This is the mechanism that stops one environment's
+# scale test starving the other two on shared nodes (ADR-0008 consequences) and
+# it is the resource the quota-exhaustion exercise needs.
+#
+# Only requests are capped, plus object counts. Limits are deliberately not
+# capped here: LimitRange sets a default limit, and a quota on limits would turn
+# a workload that forgot an explicit limit into a rejected pod rather than a
+# pod with the default. The overlay sets the numbers; the base fixes which
+# fields exist so the three environments cannot diverge in kind, only in size.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: environment-quota
+spec:
+  hard:
+    requests.cpu: "1"
+    requests.memory: 1Gi
+    # Counts are quota'd too: quota without object counts does not stop a
+    # replica-count typo from filling a node.
+    count/deployments.apps: "10"
+    count/pods: "20"
+    count/services: "10"
+    count/configmaps: "20"
+    # No count/secrets: External Secrets creates Secrets and a quota on them
+    # would fail a sync for a reason unrelated to the workload.

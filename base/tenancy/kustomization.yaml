@@ -1,0 +1,8 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Quota and limits for one environment namespace. The overlay patches the
+# numbers; this base fixes the shape so a typo cannot silently drop a field.
+resources:
+  - resourcequota.yaml
+  - limitrange.yaml

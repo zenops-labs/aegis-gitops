@@ -1,0 +1,23 @@
+# Defaults and guards for pods that declare nothing, and a floor that catches
+# nonsense. The default request is set explicitly: if a LimitRange defaulted
+# only the limit, Kubernetes would copy the limit into the request, and every
+# pod would reserve its burst — the opposite of what requests are for.
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: environment-limits
+spec:
+  limits:
+    - type: Container
+      defaultRequest:
+        cpu: 50m
+        memory: 64Mi
+      default:
+        cpu: 250m
+        memory: 128Mi
+      max:
+        cpu: "1"
+        memory: 1Gi
+      min:
+        cpu: 10m
+        memory: 16Mi
