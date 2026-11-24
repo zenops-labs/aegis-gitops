@@ -1,0 +1,21 @@
+# The environment namespace, created here rather than in each overlay.
+#
+# The name is supplied by the overlay's `namespace:` field, not written here.
+# One base therefore serves dev, staging and prod-sim without a per-environment
+# copy, and Kustomize refuses to render an overlay that omits `namespace:` — so
+# a new overlay cannot silently deploy into `default`, which is not ours and
+# carries no quota or default-deny policy.
+#
+# Pod Security Standards "restricted" is *enforced*, not merely audited. R-011's
+# isolation is soft; a privileged pod in one namespace is a path to the node and
+# therefore to every other namespace scheduled on it.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: placeholder
+  labels:
+    project: aegis
+    owner: platform
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
