@@ -1,0 +1,211 @@
+# Alert rules.
+#
+# Every rule here names a symptom a user or an operator can observe, never a
+# cause. "CPU is at 85%" is not a symptom: a service at 85% CPU returning 200 in
+# 40ms is healthy, and an alert on it teaches the team to ignore alerts. The
+# rules below fire on what the service did, so a rule firing means something is
+# already wrong, and action is already justified.
+#
+# Every rule carries `runbook_url`. That is asserted mechanically by
+# tools/verify-observability.sh and by the runbook existence check in
+# aegis-project, because an alert without a runbook is an interruption with no
+# next step (ADR-0010 decision 4).
+#
+# The runbook paths are absolute in this repository; the verification script
+# resolves each one against aegis-project/docs/sre/runbooks/ so a renamed file is a
+# build failure rather than a dead link discovered during an incident.
+
+groups:
+  # ---- AEGIS-063 / ADR-0010: symptom-based alerts ---------------------
+
+  - name: aegis-api-slo
+    rules:
+      # SLO-1 at 99.9% gives an error budget of 0.001. A multi-window burn
+      # rate of 14.4x exhausts a 30-day budget in 2 days; the 1h/5m pair is
+      # used because both windows must agree, which suppresses the single
+      # spike that would page for a one-minute blip.
+      - alert: ServiceErrorBudgetBurn
+        expr: |
+          aegis:http_request_error_ratio:rate5m > (14.4 * 0.001)
+          and
+          aegis:http_request_error_ratio:rate30m > (14.4 * 0.001)
+        for: 2m
+        labels:
+          severity: critical
+          slo: SLO-1
+        annotations:
+          summary: "{{ $labels.app }} in {{ $labels.namespace }} is burning its error budget"
+          description: >-
+            The 5-minute and 30-minute 5xx ratios both exceed 1.44% (14.4x
+            the 99.9% availability target). At this rate the 30-day error
+            budget is exhausted in about two days.
+          runbook_url: aegis-project/docs/sre/runbooks/error-budget-burn.md
+
+      # The severity-lower sibling of the rule above. Same symptom, slower
+      # burn: the budget lasts about a week at 6x. It is a warning because
+      # nobody should be woken for it, but it should not be invisible
+      # either.
+      - alert: ServiceErrorBudgetBurnSlow
+        expr: |
+          aegis:http_request_error_ratio:rate30m > (6 * 0.001)
+        for: 15m
+        labels:
+          severity: warning
+          slo: SLO-1
+        annotations:
+          summary: "{{ $labels.app }} in {{ $labels.namespace }} has an elevated error ratio"
+          description: >-
+            The 30-minute 5xx ratio exceeds 0.6% (6x the availability
+            target). Sustainable for about a week, not for a month.
+          runbook_url: aegis-project/docs/sre/runbooks/error-budget-burn.md
+
+      # SLO-2: 95% of reads under 200ms. p99 rather than p95 because the
+      # tail is what a user notices and what a slow query produces; a p99
+      # above 1s means at least 1% of users waited a second.
+      - alert: AegisApiHighLatency
+        expr: |
+          histogram_quantile(
+            0.99,
+            sum by (namespace, app, le) (
+              rate(http_server_request_duration_seconds_bucket{route=~"/v1/shipments.*"}[5m])
+            )
+          ) > 1.0
+        for: 10m
+        labels:
+          severity: warning
+          slo: SLO-2
+        annotations:
+          summary: "p99 read latency on {{ $labels.app }} is above 1s"
+          description: >-
+            The 99th percentile server-side latency for shipment reads has
+            exceeded 1 second for 10 minutes. The SLO target is 95% under
+            200ms.
+          runbook_url: aegis-project/docs/sre/runbooks/api-high-latency.md
+
+  - name: aegis-pod-health
+    rules:
+      # Crash-looping is a symptom with no ambiguity: the process cannot
+      # stay up. rate() over restarts catches a pod that restarts twice a
+      # minute forever, which a `> 3` gauge threshold would miss.
+      - alert: PodCrashLooping
+        expr: |
+          max by (namespace, pod, container) (
+            increase(kube_pod_container_status_restarts_total[10m])
+          ) > 2
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.pod }} is crash-looping"
+          description: >-
+            Container {{ $labels.container }} in pod {{ $labels.pod }}
+            ({{ $labels.namespace }}) restarted more than twice in 10
+            minutes. A restart loop means the current revision cannot run.
+          runbook_url: aegis-project/docs/sre/runbooks/pod-crash-looping.md
+
+      # Readiness flapping is the failure that a crash-loop alert misses: the
+      # process stays up but keeps leaving and rejoining the Service, so
+      # traffic is served by a shifting subset of pods. A dependency that
+      # refuses connections intermittently looks exactly like this.
+      - alert: PodReadinessFlapping
+        expr: |
+          changes(kube_pod_status_ready{condition="true"}[15m]) > 4
+          and
+          kube_pod_status_ready{condition="true"} == 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.pod }} is flapping between ready and not-ready"
+          description: >-
+            Pod {{ $labels.pod }} ({{ $labels.namespace }}) changed readiness
+            more than 4 times in 15 minutes and is currently not ready. It is
+            being added to and removed from Service endpoints repeatedly.
+          runbook_url: aegis-project/docs/sre/runbooks/readiness-flapping.md
+
+  - name: aegis-async-freshness
+    rules:
+      # Outbox lag (SLO-3). Lag that is large but constant is a slow system;
+      # lag that is *growing* is a stopped one, and only the second needs a
+      # human now. Comparing the newest row's age to its growth rate
+      # separates them.
+      - alert: OutboxLagGrowing
+        expr: |
+          (
+            aegis_outbox_lag_seconds
+            -
+            aegis_outbox_lag_seconds offset 15m
+          ) > 60
+          and
+          aegis_outbox_lag_seconds > 300
+        for: 10m
+        labels:
+          severity: critical
+          slo: SLO-3
+        annotations:
+          summary: "outbox lag on {{ $labels.app }} grew by more than 60s in 15 minutes"
+          description: >-
+            The age of the oldest unpublished outbox row in
+            {{ $labels.namespace }} has grown by more than 60 seconds in 15
+            minutes and is above 5 minutes, so the backlog is not draining.
+            The freshness SLO (99% under 5s) is being violated.
+          runbook_url: aegis-project/docs/sre/runbooks/outbox-lag-growth.md
+
+      # The consumer side of the same freshness SLO. Distinct runbook
+      # because the fix is different: the outbox is the producer's relay,
+      # this is the worker's own progress.
+      - alert: ConsumerLagHigh
+        expr: |
+          aegis_consumer_pending_messages > 1000
+        for: 10m
+        labels:
+          severity: warning
+          slo: SLO-3
+        annotations:
+          summary: "durable consumer {{ $labels.consumer }} has a large pending backlog"
+          description: >-
+            Durable consumer {{ $labels.consumer }} has had more than 1000
+            pending messages for 10 minutes. Delivery is lagging its
+            produce rate or the consumer has stopped.
+          runbook_url: aegis-project/docs/sre/runbooks/consumer-lag.md
+
+  - name: aegis-delivery
+    rules:
+      # A failed GitOps sync means Git no longer describes the cluster. It
+      # is a critical platform alert because every other alert may now be
+      # describing a state nobody can explain from the repository.
+      - alert: GitOpsSyncFailed
+        expr: |
+          max by (namespace, application) (
+            gitops_app_sync_failed == 1
+          ) > 0
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "GitOps sync for {{ $labels.application }} is failing"
+          description: >-
+            The desired state in Git for {{ $labels.application }} has not
+            converged for 10 minutes. Allowing for a real rollout, a sync
+            failure this long means either an invalid manifest or an
+            unreachable API server.
+          runbook_url: aegis-project/docs/sre/runbooks/gitops-sync-failed.md
+
+      # The observability stack monitoring itself. If the collector is down
+      # the stack looks healthy while receiving nothing, which is the
+      # failure ADR-0010 exists to prevent.
+      - alert: TelemetryIngressDown
+        expr: |
+          absent(up{job="kubernetes-pods", pod=~"otel-collector.*"} == 1)
+          or
+          max by (namespace) (up{job="kubernetes-pods", pod=~"otel-collector-.*"}) == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "the OpenTelemetry Collector is not being scraped"
+          description: >-
+            Prometheus cannot scrape the collector. Every service's traces,
+            metrics and logs travel through it, so the dashboards are now
+            showing stale data rather than a quiet system.
+          runbook_url: aegis-project/docs/sre/runbooks/telemetry-ingress-down.md

@@ -1,0 +1,52 @@
+# Prometheus's service discovery is the one place in this repository where a
+# ClusterRole is justified, so it is written down here rather than slipped into
+# a shared file.
+#
+# Reading pods, services, endpoints and namespaces cluster-wide is what
+# `kubernetes_sd_configs` does. It cannot be narrowed to one namespace without
+# giving up the per-namespace discovery the dashboards need. The grant is
+# read-only (get/list/watch) and carries no `secrets` rule: a service-discovery
+# role that can read secrets is the standard way a monitoring namespace becomes
+# the way into every other namespace.
+#
+# The subject namespace is written literally because Kustomize does not rewrite
+# RoleBinding or ClusterRoleBinding subjects. A placeholder here would render a
+# binding that grants nothing and fails silently at runtime.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: prometheus-discovery
+  labels:
+    app.kubernetes.io/name: prometheus
+rules:
+  - apiGroups: [""]
+    resources: [nodes, nodes/metrics, services, endpoints, pods, namespaces]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: prometheus-discovery
+  labels:
+    app.kubernetes.io/name: prometheus
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: prometheus-discovery
+subjects:
+  - kind: ServiceAccount
+    name: prometheus
+    namespace: aegis-platform
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prometheus
+  labels:
+    app.kubernetes.io/name: prometheus

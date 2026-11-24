@@ -1,0 +1,22 @@
+# Recording rules for the SLO ratios the alerts and dashboards share.
+# Kept in their own file so the proportion-of-requests arithmetic exists
+# in one place instead of being re-derived, slightly differently, in each
+# alert expression and each dashboard panel.
+
+groups:
+  - name: aegis-slo-recording
+    interval: 30s
+    rules:
+      # SLO-1: the availability SLI, as a ratio of good to valid events.
+      # `route` is a label the API is required to carry (TELEMETRY.md §3
+      # forbids full URLs as labels precisely so this stays low-cardinality).
+      - record: aegis:http_request_error_ratio:rate5m
+        expr: |
+          sum by (namespace, app) (rate(http_server_requests_total{status=~"5.."}[5m]))
+          /
+          clamp_min(sum by (namespace, app) (rate(http_server_requests_total[5m])), 0.011)
+      - record: aegis:http_request_error_ratio:rate30m
+        expr: |
+          sum by (namespace, app) (rate(http_server_requests_total{status=~"5.."}[30m]))
+          /
+          clamp_min(sum by (namespace, app) (rate(http_server_requests_total[30m])), 0.011)
