@@ -1,0 +1,71 @@
+# Secrets, credentials and generated artefacts
+
+# Environment and local overrides
+.env
+.env.*
+!.env.example
+*.local
+*.local.*
+local.mk
+
+# AWS and cloud credentials
+.aws/
+aws/
+*.pem
+*.key
+!docs/**/*.key.example
+credentials.csv
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfplan.json
+.terraform/
+.terraform.lock.hcl.bak
+terraform.tfvars
+*.auto.tfvars
+!*.auto.tfvars.example
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+
+# Kubernetes
+kubeconfig
+kubeconfig.*
+*.kubeconfig
+.kube/
+*.kubeconfig.yaml
+
+# Secrets material
+*.p12
+*.pfx
+*.jks
+secrets.yaml
+*secret*.yaml
+!docs/**/example-secret.yaml
+*.agekey
+age.key
+cosign.key
+cosign.pub
+
+# Tooling caches and build output
+target/
+node_modules/
+dist/
+build/
+bin/
+.tmp/
+tmp/
+*.log
+coverage/
+.DS_Store
+
+# Editor
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.example.json
+
+# Agent scratch
+.agent-tmp/
+coordination/reports/**/raw/
