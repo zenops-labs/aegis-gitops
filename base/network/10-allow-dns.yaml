@@ -1,7 +1,30 @@
 # DNS egress. Without it, every name lookup fails once default-deny is in force,
-# and the resulting failure looks like a broken application rather than a
-# policy. Scoped to kube-system and to UDP/TCP 53 — a wider allow would make the
-# resolver a general-purpose egress path.
+# and the resulting failure looks like a broken application rather than a policy.
+#
+# There are TWO destinations, and both are required. This was found by test on
+# 2026-11-25: a pod with this policy applied could not resolve anything, while
+# an unrestricted pod could.
+#
+#   1. CoreDNS pods in kube-system, reached at their pod IPs. The namespace
+#      selector below covers this path.
+#   2. The kube-dns Service ClusterIP (10.43.0.10 on this cluster). A pod is
+#      normally given the ClusterIP in /etc/resolv.conf, but Cilium rewrites the
+#      destination to a backend pod IP before policy evaluation, so a namespace
+#      selector alone does not reliably admit the ClusterIP path. The ipBlock
+#      rule below is what actually makes resolution work in practice.
+#
+# Measured, with default-deny in force and only the namespaceSelector rule:
+#   nslookup <name> 10.42.0.1  -> answers (pod IP path allowed)
+#   nslookup <name> 10.43.0.10 -> timeout, Hubble POLICY_DENIED (ClusterIP path)
+# With the ipBlock rule added, both answer and external names resolve.
+#
+# The CIDR is the cluster service range, which k3s fixes at 10.43.0.0/16 with
+# kube-dns at .10. If the service CIDR changes, this must change with it; the
+# values are recorded in aegis-project/docs/research/LOCAL_CLUSTER_CAPACITY.md.
+#
+# Narrowness is deliberate: port 53 only, to the resolver only. A wider rule
+# would make DNS a general-purpose egress path, which is the mistake this
+# comment exists to prevent someone repeating.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -15,6 +38,14 @@ spec:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - ipBlock:
+            cidr: 10.43.0.10/32
       ports:
         - protocol: UDP
           port: 53
