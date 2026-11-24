@@ -1,0 +1,87 @@
+receivers:
+  otlp:
+    protocols:
+      # 4317 is OTLP/gRPC, 4318 is OTLP/HTTP. Both are open because a
+      # language SDK's default differs and a service should not have to
+      # change transport to match our choice.
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  # Batching protects the backends from a request-per-span pattern: the
+  # defaults are tuned for a single small node, not for a real deployment.
+  batch:
+    timeout: 5s
+    send_batch_size: 512
+  # Cardinality is the failure mode that kills a short-retention
+  # Prometheus: a label value per user id turns one series into millions.
+  # Dropping them at the ingress means a misconfigured service cannot do it.
+  transform:
+    metric_statements:
+      - context: datapoint
+        statements:
+          - delete_key(attributes, "user_id") if attributes["user_id"] != nil
+  # Redaction is implemented here on purpose (TELEMETRY.md §4): one place
+  # to get right, and a service cannot leak past it.
+  attributes:
+    actions:
+      - key: http.request.header.authorization
+        action: delete
+      - key: http.request.header.cookie
+        action: delete
+      - key: http.request.header.idempotency-key
+        action: delete
+  memory_limiter:
+    # The collector is in the request path of every service that emits
+    # telemetry. Without a limiter it grows until the container is OOM
+    # killed, and the restart takes the whole ingress down with it. 80% of
+    # the 192Mi limit, so the limit is reached by shedding, not by the
+    # kernel.
+    check_interval: 1s
+    limit_mib: 153
+    spike_limit_mib: 32
+
+exporters:
+  # The metrics pipeline exports OTLP to Prometheus, which accepts OTLP
+  # writes because `--web.enable-otlp-receiver` is set there. Both services
+  # therefore feed one Prometheus, not two competing scrapers, and the
+  # collector remains the only thing applications talk to.
+  otlphttp/prometheus:
+    endpoint: http://prometheus.aegis-platform.svc.cluster.local:9090/api/v1/otlp
+    tls:
+      insecure: true
+  otlphttp/tempo:
+    endpoint: http://tempo.aegis-platform.svc.cluster.local:4318
+    tls:
+      insecure: true
+  otlphttp/loki:
+    # Loki's OTLP endpoint exposes a logs path; the exporter appends
+    # /v1/logs.
+    endpoint: http://loki.aegis-platform.svc.cluster.local:3100/otlp
+    tls:
+      insecure: true
+
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+
+service:
+  extensions: [health_check]
+  # One pipeline per signal, as TELEMETRY.md §1 requires. A single merged
+  # pipeline would need per-signal exporters anyway and would hide which
+  # signal is dropping data under back-pressure.
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, attributes, batch]
+      exporters: [otlphttp/tempo]
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter, transform, batch]
+      exporters: [otlphttp/prometheus]
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, attributes, batch]
+      exporters: [otlphttp/loki]
