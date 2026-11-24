@@ -23,6 +23,33 @@
 #     syncPolicy. Rejected: syncPolicy is an object field, so this hits the same
 #     wall.
 #
+# ## The repoURL appears four times, and that is a known cost
+#
+# Two ApplicationSets, each with the URL in the generator AND in the template
+# source, makes four occurrences of one fact. A YAML alias would share it within
+# one document, but these are separate documents and the root Application
+# applies them as separate objects; kustomize could substitute it, but the root
+# Application reads this directory as plain files, not a kustomization.
+#
+# The mitigation is not clever indirection, it is a check:
+# tools/verify-argocd.sh asserts that all four values are identical and that
+# they name either the GitHub repository or the lab source, so a stale URL in
+# one of the four fails the build rather than producing one Application that
+# silently cannot fetch.
+#
+# ## Which URL, and why it is not the GitHub one here
+#
+# The URL below is the in-cluster lab source from argocd/lab/git-daemon.yaml,
+# not `https://github.com/zenops-labs/aegis-gitops.git`. This repository is
+# local-only by policy, so the GitHub remote has no Argo CD manifests and every
+# generator fails with "authentication required: Repository not found" —
+# measured on this cluster.
+#
+# Moving to the real remote is a four-line change in this file plus removing the
+# URL from project.yaml and deleting argocd/lab/, and it should be done as one
+# commit once the manifests are pushed. Until then the lab source is what makes
+# the promotion, drift and rollback behaviour observable at all.
+#
 # So: the same template body twice, differing in exactly one field. The
 # duplication is real and is confined to `automated`. Everything else — source,
 # destination, sync options, retry, labels — is identical, and the verify script
@@ -58,7 +85,7 @@ spec:
 
   generators:
     - git:
-        repoURL: https://github.com/zenops-labs/aegis-gitops.git
+        repoURL: http://git-daemon.argocd.svc:9418/served.git
         revision: HEAD
         directories:
           - path: overlays/*
@@ -90,7 +117,7 @@ spec:
     spec:
       project: aegis
       source:
-        repoURL: https://github.com/zenops-labs/aegis-gitops.git
+        repoURL: http://git-daemon.argocd.svc:9418/served.git
         targetRevision: HEAD
         path: '{{ .path.path }}'
         kustomize: {}
@@ -164,7 +191,7 @@ spec:
 
   generators:
     - git:
-        repoURL: https://github.com/zenops-labs/aegis-gitops.git
+        repoURL: http://git-daemon.argocd.svc:9418/served.git
         revision: HEAD
         directories:
           - path: overlays/prod-sim
@@ -187,7 +214,7 @@ spec:
     spec:
       project: aegis
       source:
-        repoURL: https://github.com/zenops-labs/aegis-gitops.git
+        repoURL: http://git-daemon.argocd.svc:9418/served.git
         targetRevision: HEAD
         path: '{{ .path.path }}'
         kustomize: {}

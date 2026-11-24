@@ -258,6 +258,19 @@ chk = ->(cond, msg) { failures << msg unless cond }
   chk.(!manual.nil?, "#{env}: aegis-environments-manual missing")
   next if auto.nil? || manual.nil?
 
+  # The four repoURL values must agree. See the header for why they are four
+  # and not one.
+  urls = objs.flat_map do |as|
+    [as.dig("spec", "generators", 0, "git", "repoURL"),
+     as.dig("spec", "template", "spec", "source", "repoURL")]
+  end.compact.uniq
+  chk.(urls.size == 1, "#{env}: repoURL values disagree: #{urls.inspect}")
+  urls.each do |u|
+    chk.(%w[https://github.com/zenops-labs/aegis-gitops.git
+            http://git-daemon.argocd.svc:9418/served.git].include?(u),
+         "#{env}: repoURL #{u.inspect} is neither the GitHub repo nor the lab source")
+  end
+
   [auto, manual].each do |as|
     chk.(as["kind"] == "ApplicationSet", "#{env}: kind is #{as['kind']}")
     tpl = as.dig("spec", "template") || {}
