@@ -1,0 +1,22 @@
+# DNS egress. Without it, every name lookup fails once default-deny is in force,
+# and the resulting failure looks like a broken application rather than a
+# policy. Scoped to kube-system and to UDP/TCP 53 — a wider allow would make the
+# resolver a general-purpose egress path.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-dns
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53

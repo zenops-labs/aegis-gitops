@@ -1,0 +1,31 @@
+# Telemetry egress to the OTel collector.
+#
+# The collector lives in aegis-platform (ADR-0008 decision 1), a namespace this
+# task does not create. Until it exists this rule matches no pod and telemetry
+# traffic is denied; that is the intended fail-closed behaviour, and it is
+# recorded in REMAINING_WORK rather than worked around with a wider selector.
+#
+# OTLP/gRPC is 4317, OTLP/HTTP is 4318. The service name is `otel-collector`,
+# which is the collector Helm chart's default; pin it when the platform overlay
+# is written, and change it here if that overlay chooses another name.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-telemetry
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: aegis-platform
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: otel-collector
+      ports:
+        - protocol: TCP
+          port: 4317
+        - protocol: TCP
+          port: 4318

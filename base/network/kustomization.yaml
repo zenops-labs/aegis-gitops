@@ -1,0 +1,11 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Network policy for one environment namespace. The numeric file prefixes put
+# default-deny first in the rendered output, which is the order a reader needs:
+# everything after it is a narrowing exception to it.
+resources:
+  - 00-default-deny.yaml
+  - 10-allow-dns.yaml
+  - 20-allow-telemetry.yaml
+  - 30-allow-data.yaml

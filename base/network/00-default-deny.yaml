@@ -1,0 +1,14 @@
+# Default-deny. One policy per direction, each selecting every pod in the
+# namespace, each with no allow rule of its own. A pod's effective policy is the
+# union of the policies selecting it, so the specific allows in the neighbouring
+# files only ever *add* to this, never override it. Nothing here can be widened
+# by a workload manifest.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress

@@ -5,4 +5,5 @@ kind: Kustomization
 # environment namespace; the overlay supplies the namespace and the env label.
 resources:
   - namespaces.yaml
+  - network
   - tenancy

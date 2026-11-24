@@ -1,0 +1,70 @@
+# Data egress to PostgreSQL, NATS and Valkey in aegis-data.
+#
+# Each backend is its own rule with its own port so that a failure names one
+# port, and so removing one backend is a one-rule change. Kubernetes has no
+# portable named port for another pod, so these are numeric: 5432 PostgreSQL,
+# 4222 NATS client, 6379 Valkey.
+#
+# This allows *reaching* the shared data namespace, not reading another
+# environment's data. ADR-0008 decision 3 keeps per-environment database roles,
+# NATS credentials and cache prefixes; that separation is credential-level and
+# is not implemented by this task — recorded in REMAINING_WORK.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-postgres
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: aegis-data
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: postgresql
+      ports:
+        - protocol: TCP
+          port: 5432
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-nats
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: aegis-data
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: nats
+      ports:
+        - protocol: TCP
+          port: 4222
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-valkey
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: aegis-data
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: valkey
+      ports:
+        - protocol: TCP
+          port: 6379
