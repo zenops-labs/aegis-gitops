@@ -1,0 +1,185 @@
+# In-cluster Git source for the drift and rollback exercise.
+#
+# This is a LABORATORY AID, not part of the delivery model, and it exists for one
+# reason: the controller can only reconcile from a Git remote it can reach, and
+# this repository is local-only by policy (no push). The GitHub remote has no
+# Argo CD manifests in it, so pointing at `https://github.com/zenops-labs/...`
+# produces an Application that never reconciles.
+#
+# The alternative would be to push, which is forbidden, or to claim drift
+# evidence that cannot exist. Neither is acceptable, so a snapshot of the
+# repository is served read-only from inside the cluster, out of a ConfigMap.
+#
+# Served as git **smart HTTP** through `git http-backend`, not `git daemon` and
+# not a plain file server.
+#
+# Measured obstacles, recorded because each one cost time and each one is the
+# kind of thing a reader will hit again:
+#
+#   1. `git daemon` does not exist in `alpine/git`: "git: 'daemon' is not a git
+#      command". That image is a thin client, not a server.
+#   2. Dumb HTTP (a static file server over `git update-server-info` output)
+#      serves `info/refs` correctly — verified with curl, HTTP 200 — but the
+#      repo-server's go-git client fails with `failed to list refs: unexpected
+#      EOF` against it. go-git does not fall back to dumb HTTP.
+#   3. So: `git http-backend` behind a tiny CGI shim. It speaks the
+#      `git-upload-pack` protocol go-git expects.
+#
+# What this does NOT prove:
+#   - It is not a credential model. There is no authentication at all.
+#   - It is not how the real system fetches. That is an HTTPS URL with a
+#     deploy key or a GitHub App, and none of that is configured.
+#   - The ConfigMap is a snapshot. It must be re-applied after every commit, so
+#     it cannot be the source of truth for a running system.
+#   - The Service is ClusterIP, so it is reachable from inside the cluster and
+#     nowhere else.
+#
+# This file is deleted once the repository is pushed and a cluster can reach it.
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: git-daemon
+  # Explicit, not inherited. Without this the object lands in `default`, which
+  # has no Pod Security labels and is not ours — measured on the first apply.
+  namespace: argocd
+  labels:
+    project: aegis
+    owner: platform
+    app.kubernetes.io/component: lab-git-source
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: git-daemon
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: git-daemon
+        project: aegis
+        owner: platform
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        # Root for the setup step only: `apk add` and `tar` both need to write
+        # outside /srv. The server itself runs unprivileged, and the container
+        # holds no credentials and serves a public snapshot. A stricter design
+        # would bake a purpose-built image; that is more machinery than a lab
+        # source needs, and it would be an unpublished image referenced by tag.
+        runAsUser: 0
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: git-daemon
+          image: alpine:3.21
+          command:
+            - sh
+            - -c
+            - |
+              set -eu
+              apk add --no-cache git git-daemon python3 >/dev/null
+              mkdir -p /srv/git
+              tar xzf /seed/served.tgz -C /srv/git
+              cat > /srv/cgi.py <<'PY'
+              # Minimal CGI shim for git http-backend. It exists because
+              # stdlib Python has no CGI server on 3.13+ and installing one
+              # would be a bigger dependency than these forty lines.
+              import os, subprocess, sys
+              from http.server import BaseHTTPRequestHandler, HTTPServer
+
+              ROOT = "/srv/git"
+
+              class H(BaseHTTPRequestHandler):
+                  def do_GET(self):
+                      self.run_git()
+                  def do_POST(self):
+                      self.run_git()
+
+                  def run_git(self):
+                      length = int(self.headers.get("Content-Length") or 0)
+                      body = self.rfile.read(length) if length else b""
+                      env = dict(os.environ)
+                      env.update({
+                          "GIT_PROJECT_ROOT": ROOT,
+                          "GIT_HTTP_EXPORT_ALL": "1",
+                          "PATH_INFO": self.path.split("?")[0],
+                          "QUERY_STRING": self.path.split("?")[1] if "?" in self.path else "",
+                          "REQUEST_METHOD": self.command,
+                          "CONTENT_TYPE": self.headers.get("Content-Type", ""),
+                          "CONTENT_LENGTH": str(len(body)),
+                          "REMOTE_USER": "",
+                          "REMOTE_ADDR": self.client_address[0],
+                      })
+                      p = subprocess.run(["git", "http-backend"], input=body,
+                                         env=env, capture_output=True)
+                      out = p.stdout
+                      head, _, payload = out.partition(b"\r\n\r\n")
+                      status = "200 OK"
+                      headers = []
+                      for line in head.split(b"\r\n"):
+                          if not line:
+                              continue
+                          k, _, v = line.partition(b": ")
+                          if k.lower() == b"status":
+                              status = v.decode()
+                          else:
+                              headers.append((k.decode(), v.decode()))
+                      self.send_response(int(status.split()[0]))
+                      for k, v in headers:
+                          self.send_header(k, v)
+                      self.send_header("Content-Length", str(len(payload)))
+                      self.end_headers()
+                      self.wfile.write(payload)
+
+                  def log_message(self, *a):
+                      pass
+
+              HTTPServer(("0.0.0.0", 9418), H).serve_forever()
+              PY
+              exec python3 /srv/cgi.py
+          ports:
+            - name: git
+              containerPort: 9418
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 192Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: seed
+              mountPath: /seed
+              readOnly: true
+            - name: srv
+              mountPath: /srv
+      volumes:
+        - name: seed
+          configMap:
+            name: git-src
+        - name: srv
+          emptyDir:
+            sizeLimit: 256Mi
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: git-daemon
+  namespace: argocd
+  labels:
+    project: aegis
+    owner: platform
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: git-daemon
+  ports:
+    - name: git
+      port: 9418
+      targetPort: git

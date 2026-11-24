@@ -1,37 +1,58 @@
 # One Application per environment, generated from the directories on disk.
 #
-# Why a git *directory* generator rather than a file (`files:`) or a list:
+# Two ApplicationSets, not one. That needs justifying, because "why not one" is
+# the obvious question.
 #
-# - A list duplicates the environment names in two places, and the copy in the
-#   ApplicationSet is the one nobody updates.
-# - A `files:` generator needs a per-environment parameters file, which then
-#   has to agree with the overlay that actually exists. Two files, one truth,
-#   and the failure mode is a green Application pointing at a directory that
-#   was renamed.
-# - A directory generator reads the repository's own structure. Adding
-#   `overlays/canary/` with a valid `kustomization.yaml` creates a canary
-#   environment and a canary namespace in one commit. The cost is that the
-#   directory name becomes an API: renaming `overlays/dev` deletes the dev
-#   Application and its resources on the next reconcile. That is why the
-#   template below derives every name from `path.basename` instead of
-#   embedding literals.
+# The reason is a hard limitation of Go templates in ApplicationSet: templates
+# apply **per string field**, and an object field cannot be templated at all.
+# `automated:` is an object. So "auto-sync for dev and staging, none for
+# prod-sim" cannot be expressed as a conditional inside one template — the
+# documented limitation is "using control keywords across fields", and the
+# controller rejects the whole file with `error converting YAML to JSON` before
+# any generator runs. That was measured on this cluster, not assumed.
 #
-# The generator does not emit an object for a directory without a
-# `kustomization.yaml`, so `overlays/` holds only things meant to be deployed.
+# The alternatives and why they lost:
+#
+#   - One ApplicationSet with `automated` always on, and a manual-sync override
+#     patched onto prod-sim afterwards. Rejected: it needs a second manifest to
+#     correct the first, and the correction is invisible in a diff.
+#   - One ApplicationSet with a directory exclude list and two specs. Rejected:
+#     ApplicationSet has no "two templates" construct; it would be two objects
+#     anyway, just mislabelled as one.
+#   - A generator that emits `automated` as a string and `tpl`s it into
+#     syncPolicy. Rejected: syncPolicy is an object field, so this hits the same
+#     wall.
+#
+# So: the same template body twice, differing in exactly one field. The
+# duplication is real and is confined to `automated`. Everything else — source,
+# destination, sync options, retry, labels — is identical, and the verify script
+# asserts that the two rendered results agree on all of it, so a fix applied to
+# one and not the other fails the check rather than shipping.
+#
+# The generator is a git **directory** generator over `overlays/*`, filtered to
+# the sets each ApplicationSet owns. Read why a directory generator rather than
+# a list or a files generator in the header of the first ApplicationSet.
 
+---
+# 1. The auto-synced environments: dev and staging.
+#
+# Auto-sync with prune and selfHeal. A merged change reaches the cluster without
+# a human, and a manual `kubectl edit` is reverted within one reconcile. That is
+# correct for iteration and for a promotion target that should track `main`.
+#
+# The generator excludes `prod-sim` by name. Excluding the special case is
+# clearer than enumerating the common ones: when `overlays/canary/` appears it
+# lands here automatically, which is the right default (a new environment
+# should need a deliberate change to become manual, not to become automated).
 apiVersion: argoproj.io/v1alpha1
 kind: ApplicationSet
 metadata:
-  name: aegis-environments
+  name: aegis-environments-auto
   namespace: argocd
   labels:
     project: aegis
     owner: platform
 spec:
-  # The root Application applies this file, so the root Application's sync is
-  # what bootstraps the three environments. `preserveResourcesOnDeletion: false`
-  # is the default and is stated because the opposite would leave orphaned
-  # namespaces behind after a deliberate prune.
   goTemplate: true
   goTemplateOptions: ["missingkey=error"]
 
@@ -41,6 +62,8 @@ spec:
         revision: HEAD
         directories:
           - path: overlays/*
+            exclude: true
+          - path: overlays/prod-sim
 
   # Do not delete Application objects whose generated path disappeared until a
   # human looks. A typo in a directory name should cause a visible orphan, not
@@ -50,24 +73,18 @@ spec:
 
   template:
     metadata:
-      # The Application name is the directory name. `overlays/prod-sim` becomes
-      # `prod-sim`, which is also the namespace suffix and the AppProject role
-      # selector, so one identity flows through all three.
+      # The Application name is the directory name. `overlays/dev` becomes
+      # `dev`, which is also the namespace suffix, so one identity flows through
+      # template, namespace and metric label.
       name: '{{ .path.basename }}'
       namespace: argocd
       labels:
         project: aegis
         owner: platform
         environment: '{{ .path.basename }}'
-        # Export to Prometheus (controller.metrics.applicationLabels in
-        # bootstrap/values.yaml names both labels). The drift alert selects on
-        # alert_on_drift, so prod-sim is excluded from it here, in the same line
-        # that turns off its auto-sync. One decision, one place.
-        {{- if ne .path.basename "prod-sim" }}
+        # Exported to Prometheus; see bootstrap/values.yaml. Constant "true"
+        # here because every path this generator emits is auto-synced.
         alert_on_drift: "true"
-        {{- else }}
-        alert_on_drift: "false"
-        {{- end }}
       annotations:
         aegis.io/overlay-path: '{{ .path.path }}'
     spec:
@@ -81,68 +98,108 @@ spec:
         server: https://kubernetes.default.svc
         # The overlay's own `namespace:` field already pins every resource's
         # namespace and refuses to render without it. This destination is the
-        # namespace Argo CD attributes the Application to, and it must match, so
-        # it is derived the same way.
+        # namespace Argo CD attributes the Application to, and it must match.
         namespace: 'aegis-{{ .path.basename }}'
-      # --- The only per-environment branch in this file -------------------
-      #
-      # Two of three environments auto-sync. `prod-sim` does not, and the rule
-      # is written as "everything except prod-sim" rather than as a list of the
-      # two that do, so a new environment is automated by default instead of
-      # silently manual. A new environment that must be manual has to change
-      # this expression — a visible, reviewed line.
-      #
-      # Why prod-sim is manual.
-      #
-      # `prod-sim` is the environment where the promotion and rollback exercises
-      # run, and the lesson is only real if the change does not happen by
-      # itself. With auto-sync off:
-      #
-      #   - Merging to `main` changes Git and nothing else. Argo CD reports
-      #     `OutOfSync` and stays that way. The gap between "merged" and
-      #     "deployed" becomes a thing a person has to close, which is exactly
-      #     the gap a promotion approval is about.
-      #   - Drift is visible as `OutOfSync` without being auto-corrected. A
-      #     `kubectl edit` on prod-sim shows up and stays long enough to be
-      #     examined — that is the demonstration ADR-0005 decision 5 asks for.
-      #     With selfHeal on, the drift is corrected in under a minute and the
-      #     evidence disappears before anyone can look at it.
-      #   - The rollback exercise is honest. Reverting the Git commit and then
-      #     syncing is two deliberate acts with a measurement between them. Auto-
-      #     sync would make rollback a race.
-      #
-      # What this does NOT mean: prod-sim is not "safe" because it is manual.
-      # The cluster is local, the namespaces are on one node, and ADR-0008 calls
-      # this soft isolation. Manual sync buys a decision point, not protection.
-      #
-      # The cost, stated: nothing in prod-sim recovers on its own. If the commit
-      # is wrong and nobody syncs, prod-sim simply stays behind — which is
-      # correct, and means "is prod-sim current?" is a question Git cannot
-      # answer without asking Argo CD.
       syncPolicy:
-        {{- if ne .path.basename "prod-sim" }}
         automated:
           prune: true
           selfHeal: true
           allowEmpty: false
-        {{- end }}
         syncOptions:
-          # The manifests include the Namespace itself, so Argo CD creates it
-          # as part of the sync. CreateNamespace is left off deliberately:
-          # the namespace has PSS and quota labels that must come from Git, and
-          # a namespace created by Argo CD's flag would be unlabelled for one
-          # reconcile.
           - CreateNamespace=false
-          # Server-side apply is what keeps `kubectl apply` and Argo CD
-          # agreeing on large CRDs and on fields added by admission controllers
-          # (Cilium adds some). Client-side apply would report permanent diff.
           - ServerSideApply=true
-          # A shared-resource conflict fails loudly instead of the last writer
-          # winning. Two Applications claiming one object is the bug this
-          # catches.
           - FailOnSharedResource=true
-        # Three retries, then stop. An infinite retry turns a broken image into
-        # a hot loop that hides the first error message.
+        retry:
+          limit: 3
+          backoff:
+            duration: 10s
+            factor: 2
+            maxDuration: 2m
+
+---
+# 2. The manual environment: prod-sim.
+#
+# Identical to the block above except for three things, all of them the point:
+#
+#   - the generator includes only `overlays/prod-sim`
+#   - there is no `automated` block, so Argo CD prepares a change and waits
+#   - `alert_on_drift` is "false", because OutOfSync is this environment's
+#     normal resting state and an alert on the normal state is an alert people
+#     learn to ignore
+#
+# Why prod-sim is manual.
+#
+# It is the environment the promotion and rollback exercises run in, and the
+# exercise is only real if the change does not happen by itself. With auto-sync
+# off:
+#
+#   - Merging to `main` changes Git and nothing else. Argo CD reports
+#     `OutOfSync` and leaves it. The gap between "merged" and "deployed" becomes
+#     something a person has to close, which is the gap a promotion approval is
+#     about.
+#   - Drift stays visible long enough to be examined. With selfHeal on, a
+#     `kubectl edit` is reverted within a minute and the evidence is gone before
+#     anyone looks at it. That is the demonstration ADR-0005 decision 5 asks for.
+#   - Rollback is two deliberate acts with a measurement between them, not a
+#     race against a controller.
+#
+# What this does NOT mean: prod-sim is not "safe" because it is manual. The
+# cluster is local, the namespaces sit on one node, and ADR-0008 calls this soft
+# isolation. Manual sync buys a decision point, not protection.
+#
+# What it costs: nothing in prod-sim recovers on its own. If a commit is wrong
+# and nobody syncs, prod-sim stays behind — correct, and it means "is prod-sim
+# current?" is a question Git cannot answer without asking Argo CD.
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: aegis-environments-manual
+  namespace: argocd
+  labels:
+    project: aegis
+    owner: platform
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+
+  generators:
+    - git:
+        repoURL: https://github.com/zenops-labs/aegis-gitops.git
+        revision: HEAD
+        directories:
+          - path: overlays/prod-sim
+
+  syncPolicy:
+    preserveResourcesOnDeletion: false
+
+  template:
+    metadata:
+      name: '{{ .path.basename }}'
+      namespace: argocd
+      labels:
+        project: aegis
+        owner: platform
+        environment: '{{ .path.basename }}'
+        alert_on_drift: "false"
+      annotations:
+        aegis.io/overlay-path: '{{ .path.path }}'
+        aegis.io/promotion: deliberate-manual-sync
+    spec:
+      project: aegis
+      source:
+        repoURL: https://github.com/zenops-labs/aegis-gitops.git
+        targetRevision: HEAD
+        path: '{{ .path.path }}'
+        kustomize: {}
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: 'aegis-{{ .path.basename }}'
+      syncPolicy:
+        # No `automated`. Deliberate: promotion here is an act, not a merge.
+        syncOptions:
+          - CreateNamespace=false
+          - ServerSideApply=true
+          - FailOnSharedResource=true
         retry:
           limit: 3
           backoff:

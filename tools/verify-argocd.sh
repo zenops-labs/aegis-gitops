@@ -246,31 +246,69 @@ chk = ->(cond, msg) { failures << msg unless cond }
     failures << "#{env}: rendered ApplicationSet is not valid YAML: #{e.message}"
     next
   end
-  chk.(objs.size == 1, "#{env}: expected 1 object, got #{objs.size}")
-  as = objs.first
-  chk.(as && as["kind"] == "ApplicationSet", "#{env}: kind is #{as && as['kind']}")
-  next unless as
+  # Two ApplicationSets, for the reason in the header of applicationset.yaml:
+  # `automated` is an object field and Go templates cannot reach object fields.
+  chk.(objs.size == 2, "#{env}: expected 2 ApplicationSets, got #{objs.size}")
+  next unless objs.size == 2
 
-  tpl = as.dig("spec", "template") || {}
-  chk.(tpl.dig("metadata", "name") == env, "#{env}: Application name is #{tpl.dig('metadata', 'name').inspect}")
-  chk.(tpl.dig("spec", "project") == "aegis", "#{env}: project is #{tpl.dig('spec', 'project').inspect}")
-  chk.(tpl.dig("spec", "source", "path") == "overlays/#{env}",
-       "#{env}: source path is #{tpl.dig('spec', 'source', 'path').inspect}")
-  chk.(tpl.dig("spec", "destination", "namespace") == "aegis-#{env}",
-       "#{env}: destination namespace is #{tpl.dig('spec', 'destination', 'namespace').inspect}")
+  auto, manual = objs.partition { |o| o.dig("metadata", "name") == "aegis-environments-auto" }
+  auto = auto.first
+  manual = manual.first
+  chk.(!auto.nil?, "#{env}: aegis-environments-auto missing")
+  chk.(!manual.nil?, "#{env}: aegis-environments-manual missing")
+  next if auto.nil? || manual.nil?
 
-  automated = tpl.dig("spec", "syncPolicy", "automated")
-  if env == "prod-sim"
-    chk.(automated.nil?, "prod-sim has automated sync; promotion there must be deliberate")
-  else
-    chk.(automated.is_a?(Hash), "#{env} has no automated sync")
-    chk.(automated && automated["prune"] == true, "#{env}: automated.prune is not true")
-    chk.(automated && automated["selfHeal"] == true, "#{env}: automated.selfHeal is not true")
+  [auto, manual].each do |as|
+    chk.(as["kind"] == "ApplicationSet", "#{env}: kind is #{as['kind']}")
+    tpl = as.dig("spec", "template") || {}
+    chk.(tpl.dig("metadata", "name") == env,
+         "#{env}/#{as.dig('metadata', 'name')}: Application name is #{tpl.dig('metadata', 'name').inspect}")
+    chk.(tpl.dig("spec", "project") == "aegis", "#{env}: project is #{tpl.dig('spec', 'project').inspect}")
+    chk.(tpl.dig("spec", "source", "path") == "overlays/#{env}",
+         "#{env}: source path is #{tpl.dig('spec', 'source', 'path').inspect}")
+    chk.(tpl.dig("spec", "destination", "namespace") == "aegis-#{env}",
+         "#{env}: destination namespace is #{tpl.dig('spec', 'destination', 'namespace').inspect}")
+    opts = tpl.dig("spec", "syncPolicy", "syncOptions") || []
+    chk.(opts.include?("ServerSideApply=true"), "#{env}: ServerSideApply is not set")
+    chk.(opts.include?("FailOnSharedResource=true"), "#{env}: FailOnSharedResource is not set")
   end
 
-  opts = tpl.dig("spec", "syncPolicy", "syncOptions") || []
-  chk.(opts.include?("ServerSideApply=true"), "#{env}: ServerSideApply is not set")
-  chk.(opts.include?("FailOnSharedResource=true"), "#{env}: FailOnSharedResource is not set")
+  # The whole point of the split, asserted in both directions.
+  auto_sync = auto.dig("spec", "template", "spec", "syncPolicy", "automated")
+  chk.(auto_sync.is_a?(Hash), "#{env}: auto ApplicationSet has no automated sync")
+  chk.(auto_sync && auto_sync["prune"] == true, "#{env}: automated.prune is not true")
+  chk.(auto_sync && auto_sync["selfHeal"] == true, "#{env}: automated.selfHeal is not true")
+  manual_sync = manual.dig("spec", "template", "spec", "syncPolicy", "automated")
+  chk.(manual_sync.nil?, "#{env}: manual ApplicationSet has automated sync")
+
+  # Exactly one of the two may claim each environment. A path emitted by both
+  # would make two Applications own the same objects — the duplicate-writer bug
+  # this repository forbids.
+  #
+  # Argo CD's directory-generator semantics, which are easy to read backwards:
+  # `exclude: true` marks an entry as something to remove, and an entry WITHOUT
+  # `exclude` after it re-adds. So
+  #   [{path: overlays/*, exclude: true}, {path: overlays/prod-sim}]
+  # is "everything under overlays/ except prod-sim", and
+  #   [{path: overlays/prod-sim}]
+  # is "only prod-sim".
+  #
+  # The two shapes are asserted literally, because a clever matcher here would
+  # be a second implementation of Argo CD's rules and could agree with itself
+  # while disagreeing with the controller.
+  auto_dirs = auto.dig("spec", "generators", 0, "git", "directories")
+  manual_dirs = manual.dig("spec", "generators", 0, "git", "directories")
+  chk.(auto_dirs == [{ "path" => "overlays/*", "exclude" => true }, { "path" => "overlays/prod-sim" }],
+       "auto generator changed shape: #{auto_dirs.inspect}. Expected overlays/* minus prod-sim")
+  chk.(manual_dirs == [{ "path" => "overlays/prod-sim" }],
+       "manual generator changed shape: #{manual_dirs.inspect}. Expected overlays/prod-sim only")
+
+  # The metric label the drift alert selects on. A constant on each side, so it
+  # cannot silently disagree with the rule in monitoring/rules/.
+  chk.(auto.dig("spec", "template", "metadata", "labels", "alert_on_drift") == "true",
+       "#{env}: auto ApplicationSet does not set alert_on_drift=true")
+  chk.(manual.dig("spec", "template", "metadata", "labels", "alert_on_drift") == "false",
+       "#{env}: manual ApplicationSet does not set alert_on_drift=false")
 end
 
 if failures.empty?
