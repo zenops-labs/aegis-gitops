@@ -1,12 +1,22 @@
 # Argo CD install and operation
 
-**Status:** `Verified` for rendering; `Not executed` for deployment.
-**Next action:** run the install procedure below once a cluster is reachable, then
-run the drift and rollback procedure and record the timings.
+**Status:** `Verified` — installed on cluster `k3d-aegis` on 2026-11-25, with
+drift, promotion, rollback and failure-visibility exercised and timed.
+**Next action:** read `argocd/EVIDENCE.md` for the results; the timings there,
+not the procedure here, are what was observed.
 
-Everything in this document was produced without a cluster. The commands below
-have not been run against one. Where a result is quoted it came from
-`tools/verify-argocd.sh`, which renders and asserts; it does not deploy.
+This document is the **procedure**. The **results** are in
+`argocd/EVIDENCE.md`, including the two places where the measured outcome
+disagreed with what this procedure assumed:
+
+1. Rollback took 4m50s end to end, not under two minutes — because the
+   laboratory Git source caches revisions, not because of Argo CD.
+2. Two of the designs described below (§4 and §5.4) had to change when they met
+   a real controller. Those sections now describe what was actually deployed,
+   and the reasons are in the EVIDENCE document.
+
+Where a result is quoted in this file it came from `tools/verify-argocd.sh`
+(rendering and assertions) or from `argocd/EVIDENCE.md` (a real run).
 
 ## 1. What is installed, and what is not
 
@@ -83,9 +93,9 @@ satisfy it.
 
 ## 3. Install procedure
 
-**Not executed.** No cluster was reachable when this was written
-(`kubectl get nodes --request-timeout=3s` → `connection refused` against context
-`k3d-studed-local`).
+**Executed** on 2026-11-25 against `k3d-aegis`, with one deviation: the chart
+had already been installed once before the cluster was recreated, and the second
+install was the one that completed. `helm list` shows `deployed`.
 
 ```bash
 # 0. Confirm the cluster is the intended one. Two k3d clusters on one laptop
@@ -117,6 +127,12 @@ kubectl -n argocd get pods -o wide
 kubectl -n argocd get deploy,statefulset
 ```
 
+Observed: each Argo CD pod took about 20-30s to become Ready, and the whole
+install about 2 minutes. Two things slowed the first attempt and are worth
+knowing: the `argocd` image is roughly 219 MB, and on a loaded guest the API
+server can time out while it pulls. `--timeout 6m` (not 5m) is a safer default
+here.
+
 Expected: five workloads — `argocd-application-controller-0` (StatefulSet),
 `argocd-repo-server`, `argocd-server`, `argocd-redis`,
 `argocd-applicationset-controller` — and no pod whose name contains `dex` or
@@ -135,15 +151,18 @@ kubectl -n argocd port-forward svc/argocd-server 8080:443
 #    exists because a controller cannot apply itself.
 kubectl apply -f argocd/root-app.yaml
 
-# 7. Watch the tree appear. Within about a minute: root Synced, then the
-#    ApplicationSet, then three Applications named dev, staging, prod-sim.
+# 7. Watch the tree appear. Observed within about two minutes: root Synced,
+#    then both ApplicationSets, then three Applications.
 kubectl -n argocd get applications
 # NAME       SYNC STATUS   HEALTH STATUS
-# dev        Synced        Healthy
-# prod-sim   OutOfSync     Healthy     <- expected: manual sync
+# dev        Synced        Degraded    <- Degraded: placeholder image digest
+# prod-sim   OutOfSync     Degraded    <- expected: manual sync
 # root       Synced        Healthy
-# staging    Synced        Healthy
+# staging    Synced        Degraded
 kubectl -n argocd get applicationset
+# NAME                        STATUS
+# aegis-environments-auto     All applications have been generated successfully
+# aegis-environments-manual   All applications have been generated successfully
 ```
 
 After step 6, `kubectl apply` is no longer part of delivery. Anything applied
@@ -161,6 +180,14 @@ repository structure is already the list of environments.
 | `overlays/dev` | `dev` | `aegis-dev` | prune + selfHeal | `true` |
 | `overlays/staging` | `staging` | `aegis-staging` | prune + selfHeal | `true` |
 | `overlays/prod-sim` | `prod-sim` | `aegis-prod-sim` | **none** | `false` |
+
+Implemented as **two** ApplicationSets, not one: `aegis-environments-auto`
+carrying the first two rows and `aegis-environments-manual` carrying the third.
+The reason is a hard limitation — Go templates in an ApplicationSet apply per
+string field, and `automated:` is an object field, so it cannot be made
+conditional. The measurement is in `EVIDENCE.md` §2. The consequence for a
+reader: adding an environment means adding its path to one generator's list, and
+forgetting means it is not deployed at all.
 
 **Why `prod-sim` is manual.** It is the environment the promotion and rollback
 exercises run in, and the exercise is meaningless if the change applies itself.
@@ -180,8 +207,9 @@ current?" is a question Git cannot answer without asking Argo CD.
 
 ## 5. Drift detection and rollback
 
-**Not executed.** Written as a procedure with exact commands and the output
-expected, so it can be run and the result recorded rather than invented.
+**Executed** on 2026-11-25. The results are in `argocd/EVIDENCE.md` §3-§5,
+including the timings and the two results that did not match this procedure. The
+commands below are kept as the reproducible form.
 
 ### 5.1 Drift, detected
 
@@ -244,7 +272,11 @@ kubectl -n aegis-prod-sim get deploy aegis-api -o jsonpath='{.spec.replicas}{"\n
 
 A rollback that takes longer than two minutes is a finding, not a rounding
 issue — the repository rule is "under two minutes and measured, not assumed".
-**No timing is recorded here because none was measured.**
+
+**Measured on 2026-11-25: Argo CD reacted to the revert in 3 seconds; end to end
+from publishing the commit to the cluster restored took 4m50s.** The gap is the
+laboratory Git source caching revisions and needing a forced refresh, not the
+controller. Full numbers in `argocd/EVIDENCE.md` §4.2.
 
 ### 5.4 A failed sync must be a metric
 
@@ -282,6 +314,12 @@ The alert rules are in `argocd/applications/monitoring/rules/argocd-sync.rules.y
 
 The last one exists because a scrape that broke is worse than a sync that broke:
 with no samples every rule above evaluates to no data and stays quiet.
+
+Measured on 2026-11-25: a sync to a nonexistent revision left
+`argocd_app_info{name="prod-sim",phase="Error"} 1` and
+`argocd_app_sync_total{name="prod-sim",phase="Error"} 1` readable on
+`argocd-application-controller-metrics:8082`. That is the ADR-0005 decision 4
+requirement satisfied at the metric layer. **No alert fired**, because:
 
 Those rules are **not loaded by anything yet**. The Prometheus they belong to is
 owned by the observability task, and whether it brings the Prometheus Operator
@@ -349,6 +387,7 @@ pin table did not.
 | `argocd-server` ingress is unrestricted inside the namespace | Accepted; the only reachable path is a port-forward |
 | Egress 443 is open to the internet | Accepted, documented in §6 |
 | Rendered output is not schema-validated against a cluster | `kubectl --dry-run` needs an API server; measured refusal, so absent |
-| No drift/rollback evidence | **Not executed.** §5 is a procedure, not a result |
+| Rollback end-to-end exceeded two minutes | **Measured 4m50s.** Cause was the lab Git source caching revisions, not the controller. See `argocd/EVIDENCE.md` §4.2 |
 | Redis is a single pod with no persistence | Accepted; it is a cache |
-| Repository is local-only, so the controller cannot fetch it | **Blocks §5.** `repoURL` is the GitHub URL; nothing is pushed |
+| Repository is local-only, so the controller cannot fetch it | **Worked around, not solved.** A lab-only in-cluster Git source (`argocd/lab/`) serves a snapshot. Deleted when the repository is pushed |
+| The alert rules are not loaded by any Prometheus | **Open.** Sync failure is proven as a metric, not as a firing alert |
