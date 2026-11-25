@@ -1,0 +1,31 @@
+# Cluster addressing, as data rather than as constants baked into policies.
+#
+# Every NetworkPolicy ipBlock in this repository used to carry a literal
+# `10.43.x.x` copied from a k3d cluster. That is correct on k3d and WRONG on EKS,
+# where the service CIDR is 172.20.0.0/16 and the node CIDR differs again. The
+# failure is silent: an allow rule that matches nothing is still a valid policy,
+# so the workload is simply denied and looks like a broken application.
+#
+# These values are consumed by `replacements` in each overlay, so changing a
+# cluster means editing one number here (or overriding it per overlay) instead of
+# eleven scattered literals.
+#
+# Recorded for reference:
+#   k3d / k3s   service 10.43.0.0/16, kube-dns 10.43.0.10, pod 10.42.0.0/16
+#   EKS         service 172.20.0.0/16 by default, pod 10.100.0.0/16 (or VPC CIDR
+#               when using the VPC CNI), kube-dns 172.20.0.10
+#
+# The local values are the ones a `k3d` lab uses. An EKS overlay must override
+# them; tools/verify-overlays.rb fails if a rendered overlay still contains a
+# site-specific literal that does not match this ConfigMap.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: aegis-cluster-addressing
+  labels:
+    project: aegis
+    owner: platform
+data:
+  serviceCidr: "10.43.0.0/16"
+  dnsServiceIp: "10.43.0.10/32"
+  podCidr: "10.42.0.0/16"

@@ -34,7 +34,7 @@ spec:
             cidr: 172.23.0.0/16
         # The Service VIP, for clients that dial kubernetes.default.svc.
         - ipBlock:
-            cidr: 10.43.0.1/32
+            cidr: 10.43.0.0/16
       ports:
         - protocol: TCP
           port: 443

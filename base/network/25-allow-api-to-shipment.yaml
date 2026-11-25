@@ -15,6 +15,16 @@
 # policy before the DNAT to a backend pod IP. The podSelector peer alone is not
 # enough when the caller resolves a Service name.
 #
+# The ipBlock is the CLUSTER SERVICE CIDR, not one Service's address. It used to
+# be a single /32 copied from a running cluster, which is wrong twice over: it
+# changes whenever the Service is recreated, and on EKS the whole range is
+# different, so the rule would silently admit nothing. The value is injected from
+# base/cluster-addressing.yaml by each overlay.
+#
+# A /16 is broader than a /32 and still narrow in the way that matters: the port
+# is fixed at 50051 and the destination is restricted to the service range, so
+# this cannot become general egress.
+#
 # Scoped to this namespace and this port. A general intra-namespace allow would
 # remove the reason default-deny exists.
 apiVersion: networking.k8s.io/v1
@@ -33,7 +43,7 @@ spec:
             matchLabels:
               app.kubernetes.io/name: aegis-shipment
         - ipBlock:
-            cidr: 10.43.203.178/32
+            cidr: 10.43.0.0/16
       ports:
         - protocol: TCP
           port: 50051
