@@ -1,0 +1,32 @@
+# Egress to the Kubernetes API server from the monitoring namespace.
+#
+# `default-deny-all` blocks it, and without this rule kube-state-metrics
+# crash-loops with:
+#
+#   failed to communicate with apiserver:
+#     Get "https://10.43.0.1:443/version": dial tcp: i/o timeout
+#
+# The policy is correct; the allow-list was incomplete. The symptom is worth
+# recording because it looks like a broken monitoring stack rather than a
+# policy gap, and it is the third instance of the same class of error in this
+# repository: a correct default-deny plus a missing dependency allow.
+#
+# The peer is the `kubernetes` Service in the default namespace. An ipBlock on
+# the service CIDR would also work, but naming the Service keeps the intent
+# readable and survives a ClusterIP change.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-kube-apiserver
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: default
+      ports:
+        - protocol: TCP
+          port: 443

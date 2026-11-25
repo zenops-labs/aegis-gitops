@@ -16,3 +16,4 @@ resources:
   - 30-allow-grafana-queries.yaml
   - 35-allow-scrape.yaml
   - 40-allow-alert-delivery.yaml
+  - 45-allow-kube-apiserver.yaml
