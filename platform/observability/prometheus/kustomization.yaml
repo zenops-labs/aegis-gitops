@@ -22,7 +22,7 @@ resources:
 configMapGenerator:
   - name: prometheus-config
     files:
-      - prometheus.yml
+      - config/prometheus.yml
     options:
       labels:
         app.kubernetes.io/name: prometheus

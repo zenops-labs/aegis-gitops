@@ -13,7 +13,7 @@ resources:
 configMapGenerator:
   - name: tempo-config
     files:
-      - tempo-config.yaml
+      - config/tempo.yaml
     options:
       labels:
         app.kubernetes.io/name: tempo

@@ -1,0 +1,120 @@
+# Prometheus scraping.
+#
+# NetworkPolicy is not additive across a namespace once any policy selects a pod
+# for Egress: the pod becomes egress-default-deny and only named flows are
+# allowed. So every target Prometheus scrapes must be an explicit rule, and
+# "Prometheus cannot reach a target" looks identical to "the target is down" in
+# the Prometheus UI — both render as a failed scrape.
+#
+# Found on a live cluster: kube-state-metrics was Ready and serving, and its
+# target still showed `context deadline exceeded`, because only the API and
+# Alertmanager were allowed.
+#
+# The second half is the INGRESS allow at the bottom. `default-deny-all` denies
+# ingress as well as egress, so fixing only Prometheus's outbound rules moved the
+# drop from the client side to the server side:
+#   10.42.0.144:45582 -> 10.42.0.146:8080 tcp SYN  Policy denied  (endpoint 140)
+# A scrape needs both ends, and that is exactly the mistake
+# base/network/20-allow-telemetry.yaml warns about.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-prometheus-scrape
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: prometheus
+  policyTypes:
+    - Egress
+  egress:
+    # Everything Prometheus scrapes inside this namespace: kube-state-metrics,
+    # Loki and Tempo. Node and pod addresses are in the cluster pod CIDR, which
+    # is what `namespaceSelector` cannot express for a bare pod selector.
+    - to:
+        - podSelector: {}
+      ports:
+        - protocol: TCP
+          port: 8080
+        - protocol: TCP
+          port: 3100
+        - protocol: TCP
+          port: 3200
+    # The kubernetes-pods job in prometheus.yml discovers pods in every
+    # namespace that opts in with the prometheus.io/scrape annotation, so the
+    # scrape path crosses namespaces by design. Restricted to the pod CIDR, so
+    # this is "any pod", not "any address".
+    - to:
+        - ipBlock:
+            cidr: 10.42.0.0/16
+      ports:
+        - protocol: TCP
+          port: 8080
+        - protocol: TCP
+          port: 9090
+        - protocol: TCP
+          port: 9100
+        - protocol: TCP
+          port: 9234
+        - protocol: TCP
+          port: 9963
+    # Service VIPs. Prometheus addresses most targets by Service DNS name, and
+    # egress policy is evaluated on the pre-DNAT destination -- the Service IP
+    # (10.43.x.x), not the pod behind it. Without this rule the scrape to
+    # kube-state-metrics timed out even though the pod was Ready and the
+    # same-namespace pod selector above matched.
+    - to:
+        - ipBlock:
+            cidr: 10.43.0.0/16
+      ports:
+        - protocol: TCP
+          port: 8080
+        - protocol: TCP
+          port: 9090
+        - protocol: TCP
+          port: 3100
+        - protocol: TCP
+          port: 3200
+    # The kubelet and the node's own exporters. `cilium-dbg monitor --type drop`
+    # showed 10.42.0.93 -> 172.22.0.3:9234 with identity `host`, which is the
+    # node-local scrape endpoint Cilium and k3s expose. Node-scoped metrics come
+    # from the host, not from a pod, so they need their own block.
+    - to:
+        - ipBlock:
+            cidr: 172.22.0.0/16
+      ports:
+        - protocol: TCP
+          port: 10250
+        - protocol: TCP
+          port: 9234
+        - protocol: TCP
+          port: 9963
+---
+# The receiving half of the scrape. Without it `default-deny-all` drops the SYN
+# at the target and the scrape fails even though the client side is correct.
+#
+# Restricted to Prometheus as the source, not to the whole namespace, so a
+# compromised service cannot make Prometheus fetch arbitrary endpoints.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-ingress-prometheus-scrape
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values: [kube-state-metrics, loki, tempo]
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+      ports:
+        - protocol: TCP
+          port: 8080
+        - protocol: TCP
+          port: 3100
+        - protocol: TCP
+          port: 3200

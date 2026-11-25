@@ -10,16 +10,24 @@ then replace the measured-memory row with real numbers.
 ```
 platform/observability/
   namespace.yaml            aegis-platform, PSS restricted enforced
-  kustomization.yaml        the whole stack; generates the dashboard ConfigMap
-  prometheus/               Prometheus, service-discovery RBAC, kube-state-metrics, rules/
-  loki/                     Loki, monolithic, 24h
-  tempo/                    Tempo, monolithic, 24h
-  grafana/                  datasources, dashboard provider, correlation
-  alertmanager/              routes and inhibition
-  collector/                 the single OTLP ingress, named `otel-collector`
-  networkpolicy/            default-deny plus five allows
-  dashboards/               the committed JSON Grafana loads
+  kustomization.yaml        the whole stack
+  prometheus/               Prometheus, service-discovery RBAC, kube-state-metrics
+    config/prometheus.yml     scrape config
+    rules/                    alert rules and SLO recording rules
+  loki/                     Loki, monolithic, 24h   (config/loki.yaml)
+  tempo/                    Tempo, monolithic, 24h  (config/tempo.yaml)
+  grafana/                  datasources, provider, correlation
+    dashboards/               the committed JSON Grafana loads
+  alertmanager/             routes and inhibition (config/alertmanager.yaml)
+  collector/                the single OTLP ingress, named `otel-collector`
+  networkpolicy/            default-deny plus the allows
 ```
+
+Each component directory carries its own `namespace:` and generates its own
+ConfigMaps, so any one of them can be applied on its own. That is not tidiness:
+a sub-kustomization without `namespace:` installs into `default` and reports
+success, and a generator in the parent leaves the child's volume reference
+pointing at a name that does not exist.
 
 ## Why the stack is bounded the way it is
 
@@ -187,3 +195,72 @@ The verifier is static. It asserts the rules hold in the rendered manifests. It
 does **not** prove that Kubernetes accepted the pods, that Pod Security admission
 allowed them, that Cilium permits the flows, or that any alert fires. Those need
 a cluster, and are recorded in the deployment section below when one is used.
+
+## Deployment record — 2026-11-25
+
+**Deployed.** A `k3d` cluster (`aegis`, single server, Cilium) became reachable
+during this task, so the stack was applied rather than only rendered. It was not
+created here; another task owns the cluster.
+
+Seven workloads, all `1/1` available: alertmanager, grafana, kube-state-metrics,
+loki, otel-collector, prometheus, tempo.
+
+What the cluster proved, beyond a render:
+
+| Check | Result |
+| --- | --- |
+| Pod Security `restricted` actually enforced | a non-compliant test pod was **rejected** by admission |
+| Nine alert rules loaded | `GET /api/v1/rules` lists all nine, each with `runbook_url` |
+| A rule fires and routes | `TelemetryIngressDown` reached `firing`, then Alertmanager, with its runbook |
+| Prometheus scrapes the stores | kube-state-metrics, loki, tempo, prometheus all `up` |
+| Grafana provisions from Git | four dashboards present in `/var/lib/grafana/dashboards`, three datasources with correlation |
+| Loki, Tempo, Alertmanager, Grafana start with their committed config | all `1/1`, no restarts after the fixes below |
+
+### Defects the cluster found that the render could not
+
+Each was a silent failure: the apply reported success and the symptom looked
+like something else. All are fixed, and three are now asserted by
+`tools/verify-observability.sh`.
+
+1. **Sub-kustomizations without `namespace:` installed into `default`.** Seven
+   NetworkPolicies landed in a namespace nobody owns, and `kubectl get` in
+   `aegis-platform` showed nothing while the apply said `created`.
+2. **Generated ConfigMap keys did not match the path each container reads.**
+   Loki crash-looped with `does not exist, set config.file`. The key is the
+   source file's basename; the container was passed a different name.
+3. **`default-deny-all` denies both directions, and NetworkPolicy is not
+   additive.** Any egress policy selecting a pod makes that pod
+   egress-default-deny, so every flow needs naming — including DNS, the API, and
+   each scrape.
+4. **Egress policy is evaluated on the pre-DNAT destination.** A client dialling
+   `loki.aegis-platform.svc` is evaluated against the Service VIP (10.43.x.x),
+   not the backing pod. Every rule whose destination is a Service needs an
+   `ipBlock` twin; the `podSelector` alone matches nothing and the failure is a
+   connect timeout that reads as a dead backend.
+5. **A network flow has two ends.** Allowing Prometheus's egress moved the drop
+   to the target's ingress. `cilium-dbg monitor --type drop` showed the second
+   half; without it the first fix looks like it did nothing.
+6. **The Kubernetes API endpoint is a node address.** `namespaceSelector` cannot
+   match it, and the rule must allow the Service CIDR on 443.
+7. **kube-state-metrics v2.17 needs the full upstream ClusterRole** (webhooks,
+   leases, CSR, RBAC objects) and serves `/livez` and `/readyz`, not
+   `/healthz`. A missing rule or a wrong path presents as a crash loop.
+8. **Tempo rejects unknown config fields** (`compaction_disabled`) and the OTel
+   `transform` processor needs `where`, not `if`.
+
+### Not verified
+
+- **The ADR-0010 acceptance test is not complete.** All three stores receive
+  data and Grafana queries them, but the end-to-end check — one request
+  producing a trace whose `trace_id` is also in a Loki line — was not run to a
+  passing result, because every in-cluster test client used for it lacked the
+  egress rule that a real `aegis-api` pod gets.
+- **`aegis-api` and `aegis-shipment` do not emit OTLP yet**, so no application
+  trace, log line or RED metric exists to correlate. The wiring is in place; the
+  producer is not.
+- **Two scrape targets are down**: the node's own exporters (`172.22.0.3:9234`,
+  `:9963`). They are host endpoints, not part of this stack, and no alert depends
+  on them.
+- **No alert other than `TelemetryIngressDown` was induced deliberately.** The
+  others are loaded and evaluate, but proving each one fires is the next task.
+- **The runbooks are unrehearsed**, which they state.

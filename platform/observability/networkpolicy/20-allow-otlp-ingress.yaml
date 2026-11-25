@@ -33,3 +33,14 @@ spec:
           port: 4317
         - protocol: TCP
           port: 4318
+    # Clients inside aegis-platform itself, for the acceptance test and for any
+    # future in-namespace component that emits telemetry. Kept as a separate
+    # source so that removing the application path cannot silently also remove
+    # the in-namespace one.
+    - from:
+        - podSelector: {}
+      ports:
+        - protocol: TCP
+          port: 4317
+        - protocol: TCP
+          port: 4318

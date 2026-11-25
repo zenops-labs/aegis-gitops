@@ -13,7 +13,7 @@ resources:
 configMapGenerator:
   - name: alertmanager-config
     files:
-      - alertmanager-config.yaml
+      - config/alertmanager.yaml
     options:
       labels:
         app.kubernetes.io/name: alertmanager

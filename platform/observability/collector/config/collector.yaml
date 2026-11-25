@@ -22,7 +22,7 @@ processors:
     metric_statements:
       - context: datapoint
         statements:
-          - delete_key(attributes, "user_id") if attributes["user_id"] != nil
+          - delete_key(attributes, "user_id") where attributes["user_id"] != nil
   # Redaction is implemented here on purpose (TELEMETRY.md §4): one place
   # to get right, and a service cannot leak past it.
   attributes:

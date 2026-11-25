@@ -25,7 +25,6 @@ compactor:
   # retention claim in the ADR becomes false.
   compaction:
     block_retention: 24h
-  compaction_disabled: false
 
 # The retention the storage backend enforces on top of the compactor's window.
 storage:

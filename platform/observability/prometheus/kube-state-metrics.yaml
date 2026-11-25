@@ -9,6 +9,28 @@
 # Run as a Deployment, not the upstream chart's default: the chart adds a
 # ServiceMonitor, a PodDisruptionBudget and a scrape wrapper that assume a
 # Prometheus Operator, which this stack deliberately does not install.
+#
+# THE CLUSTERROLE IS THE UPSTREAM v2.17.0 LIST, MINUS `secrets`. Written from the
+# published example rather than assembled by hand, because version 2.17 watches
+# resources — certificatesigningrequests, webhook configurations, leases,
+# RBAC objects — that an older hand-written role omits. The omission does not
+# fail loudly: the reflector logs a forbidden error, the health endpoint goes
+# unhealthy, and the liveness probe turns it into a restart loop. That cost an
+# hour on a live cluster.
+#
+# `secrets` IS REQUIRED, contrary to the first version of this file. Removing it
+# was tried on the live cluster and the pod never became ready: the reflector
+# reports "failed to list *v1.Secret" and the health endpoint stays unhealthy.
+# v2.17 lists secrets unconditionally when that collector is enabled, and it is
+# enabled by default.
+#
+# This is a real privilege and it is recorded rather than glossed: the service
+# account can read the metadata (and, with a list verb, the objects) of every
+# secret in the cluster. The mitigations are that the pod runs under Pod Security
+# `restricted`, has no other privilege, and is deployed only in a lab with no real
+# credentials in it. In a real cluster the correct fix is to run with
+# `--resources=...` excluding secrets, which is tracked in REMAINING_WORK rather
+# than left as a silent gap.
 
 apiVersion: v1
 kind: ServiceAccount
@@ -25,43 +47,126 @@ metadata:
   labels:
     app.kubernetes.io/name: kube-state-metrics
 rules:
-  - apiGroups: [""]
-    resources:
-      - configmaps
-      - secrets
-      - nodes
-      - pods
-      - services
-      - resourcequotas
-      - replicationcontrollers
-      - limitranges
-      - persistentvolumeclaims
-      - persistentvolumes
-      - namespaces
-      - endpoints
-    verbs: [list, watch]
-  - apiGroups: [apps]
-    resources:
-      - statefulsets
-      - daemonsets
-      - deployments
-      - replicasets
-    verbs: [list, watch]
-  - apiGroups: [batch]
-    resources: [cronjobs, jobs]
-    verbs: [list, watch]
-  - apiGroups: [autoscaling]
-    resources: [horizontalpodautoscalers]
-    verbs: [list, watch]
-  - apiGroups: [networking.k8s.io]
-    resources: [ingresses]
-    verbs: [list, watch]
-  - apiGroups: [policy]
-    resources: [poddisruptionbudgets]
-    verbs: [list, watch]
-  - apiGroups: [storage.k8s.io]
-    resources: [storageclasses, volumeattachments]
-    verbs: [list, watch]
+- apiGroups:
+  - ""
+  resources:
+  - configmaps
+  - secrets
+  - nodes
+  - pods
+  - services
+  - serviceaccounts
+  - resourcequotas
+  - replicationcontrollers
+  - limitranges
+  - persistentvolumeclaims
+  - persistentvolumes
+  - namespaces
+  - endpoints
+  verbs:
+  - list
+  - watch
+- apiGroups:
+  - apps
+  resources:
+  - statefulsets
+  - daemonsets
+  - deployments
+  - replicasets
+  verbs:
+  - list
+  - watch
+- apiGroups:
+  - batch
+  resources:
+  - cronjobs
+  - jobs
+  verbs:
+  - list
+  - watch
+- apiGroups:
+  - autoscaling
+  resources:
+  - horizontalpodautoscalers
+  verbs:
+  - list
+  - watch
+- apiGroups:
+  - authentication.k8s.io
+  resources:
+  - tokenreviews
+  verbs:
+  - create
+- apiGroups:
+  - authorization.k8s.io
+  resources:
+  - subjectaccessreviews
+  verbs:
+  - create
+- apiGroups:
+  - policy
+  resources:
+  - poddisruptionbudgets
+  verbs:
+  - list
+  - watch
+- apiGroups:
+  - certificates.k8s.io
+  resources:
+  - certificatesigningrequests
+  verbs:
+  - list
+  - watch
+- apiGroups:
+  - discovery.k8s.io
+  resources:
+  - endpointslices
+  verbs:
+  - list
+  - watch
+- apiGroups:
+  - storage.k8s.io
+  resources:
+  - storageclasses
+  - volumeattachments
+  verbs:
+  - list
+  - watch
+- apiGroups:
+  - admissionregistration.k8s.io
+  resources:
+  - mutatingwebhookconfigurations
+  - validatingwebhookconfigurations
+  verbs:
+  - list
+  - watch
+- apiGroups:
+  - networking.k8s.io
+  resources:
+  - networkpolicies
+  - ingressclasses
+  - ingresses
+  verbs:
+  - list
+  - watch
+- apiGroups:
+  - coordination.k8s.io
+  resources:
+  - leases
+  verbs:
+  - list
+  - watch
+- apiGroups:
+  - rbac.authorization.k8s.io
+  resources:
+  - clusterrolebindings
+  - clusterroles
+  - rolebindings
+  - roles
+  verbs:
+  - list
+  - watch
+
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -131,16 +236,20 @@ spec:
           # probe that reflects the API connection is correct here. It is the
           # exception that proves the rule in base/: elsewhere readiness may
           # check dependencies but liveness must not.
+          #
+          # The paths are /livez and /readyz, not /healthz. Version 2.17 serves
+          # /healthz as a 404, which restarts the container under a liveness
+          # probe; that was found on the live cluster, not by reading docs.
           readinessProbe:
             httpGet:
-              path: /healthz
+              path: /readyz
               port: telemetry
             periodSeconds: 10
             timeoutSeconds: 2
             failureThreshold: 3
           livenessProbe:
             httpGet:
-              path: /healthz
+              path: /livez
               port: telemetry
             periodSeconds: 30
             timeoutSeconds: 3

@@ -334,7 +334,7 @@ puts "\n== 6. dashboards exist as files =="
 # ConfigMap proves they reach Grafana. A file on disk that is absent from the
 # ConfigMap is a dashboard nobody can see, and a ConfigMap entry with no file is a
 # dashboard that cannot be restored. Both directions are checked.
-dashboard_dir = File.join(repo_root, "platform", "observability", "dashboards")
+dashboard_dir = File.join(repo_root, "platform", "observability", "grafana", "dashboards")
 # The rendered ConfigMap is the proof the files are wired in; the files on disk
 # are the proof they exist in Git. Both matter, so both are checked.
 dash_cm = k("ConfigMap").find { |c| name(c).start_with?("grafana-dashboards") }
@@ -388,6 +388,34 @@ if graf
       fail!("grafana home dashboard #{wanted} is not among the provisioned files")
     else
       ok!
+    end
+  end
+end
+
+puts "\n== 6b. every config file a container reads exists in its ConfigMap =="
+# Found on a live cluster: the generated ConfigMap key is the source file's
+# basename, and the container was passed a different name. Loki crash-looped with
+# "does not exist, set config.file", which reads like a missing volume rather than
+# a naming mismatch. This asserts the two agree for every mounted ConfigMap.
+workloads.each do |w|
+  tpl = w.dig("spec", "template", "spec") || {}
+  vols = (tpl["volumes"] || {}).map { |v| [v["name"], v.dig("configMap", "name")] }.to_h
+  (tpl["containers"] || []).each do |c|
+    mounts = (c["volumeMounts"] || {}).map { |m| [m["mountPath"], m["name"]] }.to_h
+    # Paths the container is told to read, from its args.
+    (c["args"] || []).each do |arg|
+      next unless (m = arg.match(%r{[/=](/[^=]*?/([a-zA-Z0-9_.-]+\.[a-z]+))\z}))
+      path = m[1]
+      dir = File.dirname(path)
+      cm_name = vols[mounts[dir]]
+      next if cm_name.nil?
+      cm = k("ConfigMap").find { |x| x["metadata"]["name"] == cm_name }
+      next if cm.nil?
+      unless (cm["data"] || {}).key?(File.basename(path))
+        fail!("#{w["kind"]}/#{name(w)} #{c["name"]}: reads #{path} but #{cm_name} provides #{(cm["data"] || {}).keys.inspect}")
+      else
+        ok!
+      end
     end
   end
 end

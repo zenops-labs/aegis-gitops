@@ -28,22 +28,7 @@ resources:
   - collector
   - networkpolicy
 
-# Dashboard JSON is committed as files and generated into a ConfigMap here, so
-# the JSON in dashboards/ is the single copy. Adding a dashboard is adding one
-# file to the list below; nothing is clicked into a UI and nothing is duplicated.
-configMapGenerator:
-  - name: grafana-dashboards
-    files:
-      - dashboards/service-overview.json
-      - dashboards/request-latency.json
-      - dashboards/dependency-health.json
-      - dashboards/platform-health.json
-    options:
-      labels:
-        app.kubernetes.io/name: grafana
-
-# The ConfigMaps above are named with a content-hash suffix so that a change to
-# a config or a dashboard provably restarts the pod that reads it. Without this,
-# a rule change is applied to Git, reported as synced, and never loaded.
-generatorOptions:
-  disableNameSuffixHash: false
+# ConfigMaps are generated with a content-hash suffix everywhere in this tree, so
+# a config or dashboard change provably changes the pod template and restarts the
+# pod that reads it. Dashboard JSON is committed under dashboards/ and generated
+# by grafana/kustomization.yaml, which keeps that directory self-contained.

@@ -1,6 +1,17 @@
 # DNS. Without this every other allow rule below is unreachable, because the
 # backends are addressed by service name. This is the rule whose absence
 # presents as "nothing works and no logs say why".
+#
+# THE `podSelector: {}` HERE IS A WHOLE-NAMESPACE EGRESS DEFAULT, AND THAT IS THE
+# POINT AND THE TRAP. Kubernetes is not additive: as soon as any policy selects a
+# pod for Egress, that pod's egress becomes default-deny and only the rules that
+# select it are allowed. So this single rule makes every pod in aegis-platform
+# egress-default-deny, and every other egress flow must be named explicitly.
+#
+# Found on a live cluster: kube-state-metrics and Prometheus both timed out
+# reaching the API server while this file looked correct. The missing piece was
+# the API allow, and the symptom was an i/o timeout rather than a permission
+# error, which reads like a cluster fault.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -10,6 +21,12 @@ spec:
   policyTypes:
     - Egress
   egress:
+    # Both forms are needed, and the reason is the same one that broke the API
+    # allow: egress policy is evaluated on the pre-DNAT destination.
+    #
+    # A pod resolving `loki.aegis-platform.svc` sends to the kube-dns Service VIP
+    # (10.43.0.10), which no `podSelector` can match. The pod form is kept for
+    # the case where a resolver is addressed directly.
     - to:
         - namespaceSelector:
             matchLabels:
@@ -17,6 +34,14 @@ spec:
           podSelector:
             matchLabels:
               k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - ipBlock:
+            cidr: 10.43.0.0/16
       ports:
         - protocol: UDP
           port: 53

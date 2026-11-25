@@ -16,13 +16,28 @@ resources:
 configMapGenerator:
   - name: grafana-datasources
     files:
-      - datasources.yaml
+      - config/datasources.yaml
+    options:
+      labels:
+        app.kubernetes.io/name: grafana
+  # The dashboards live in grafana/dashboards/ and are generated here, so this
+  # directory is self-contained: the Deployment's volume reference is rewritten with the
+  # same content hash, and applying grafana/ alone works. Generating them in the
+  # parent produced a Deployment referencing `grafana-dashboards` while the only
+  # ConfigMap was `grafana-dashboards-<hash>`, and the pod sat in ContainerCreating
+  # with "configmap not found".
+  - name: grafana-dashboards
+    files:
+      - dashboards/service-overview.json
+      - dashboards/request-latency.json
+      - dashboards/dependency-health.json
+      - dashboards/platform-health.json
     options:
       labels:
         app.kubernetes.io/name: grafana
   - name: grafana-dashboard-provider
     files:
-      - provider.yaml
+      - config/provider.yaml
     options:
       labels:
         app.kubernetes.io/name: grafana

@@ -148,18 +148,18 @@ verify_case "drop Prometheus --storage.tsdb.retention.time" \
   ''
 
 verify_case "make Loki retention non-numeric" \
-  "platform/observability/loki/loki-config.yaml" \
+  "platform/observability/loki/config/loki.yaml" \
   '  retention_period: 24h' \
   '  retention_period: forever'
 
 verify_case "make Tempo retention non-numeric" \
-  "platform/observability/tempo/tempo-config.yaml" \
+  "platform/observability/tempo/config/tempo.yaml" \
   '    block_retention: 24h' \
   '    block_retention: always'
 
 printf '\n== 6. dashboard referenced but not committed as a file ==\n'
 verify_case "remove a dashboard from the generated ConfigMap" \
-  "platform/observability/kustomization.yaml" \
+  "platform/observability/grafana/kustomization.yaml" \
   '      - dashboards/request-latency.json
 ' \
   ''
@@ -168,6 +168,12 @@ verify_case "point the home dashboard at a file that is not provisioned" \
   "platform/observability/grafana/grafana.yaml" \
   'value: /var/lib/grafana/dashboards/service-overview.json' \
   'value: /var/lib/grafana/dashboards/never-committed.json'
+
+printf '\n== 6b. a config file the container reads is missing from its ConfigMap ==\n'
+verify_case "make Loki read a file name its ConfigMap does not provide" \
+  "platform/observability/loki/loki.yaml" \
+  '- -config.file=/etc/loki/loki.yaml' \
+  '- -config.file=/etc/loki/wrong-name.yaml'
 
 printf '\n== 7. exposure and unclassed volumes ==\n'
 verify_case "change Grafana's Service to LoadBalancer" \
