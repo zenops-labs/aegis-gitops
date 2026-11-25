@@ -1,0 +1,119 @@
+# The domain service. It belongs in base/ because every environment runs one:
+# without it aegis-api becomes permanently unready, and `Progressing` in Argo CD
+# is the honest report of that rather than a broken controller.
+#
+# Probes are gRPC, not httpGet. This service has no HTTP listener at all, so an
+# httpGet probe could never succeed -- a mistake that produced a crash-loop in
+# the first deployment of this manifest.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aegis-shipment
+  labels:
+    app.kubernetes.io/name: aegis-shipment
+    app.kubernetes.io/component: domain
+spec:
+  # `replicas` is deliberately absent. The overlay sets it, and when an HPA is
+  # added the HPA owns the field and the overlay owns only the bounds.
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: aegis-shipment
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: aegis-shipment
+        app.kubernetes.io/component: domain
+    spec:
+      automountServiceAccountToken: false
+      serviceAccountName: aegis-shipment
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: shipment
+          # Replaced by the overlay, exactly as aegis-api's is; base/ cannot know
+          # which registry an environment pulls from.
+          image: aegis-shipment:REPLACED-BY-OVERLAY
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: grpc
+              containerPort: 50051
+              protocol: TCP
+            - name: metrics
+              containerPort: 9090
+              protocol: TCP
+          env:
+            - name: AEGIS_GRPC_ADDR
+              value: 0.0.0.0:50051
+            - name: AEGIS_METRICS_ADDR
+              value: 0.0.0.0:9090
+            - name: DATABASE_URL
+              value: postgres://aegis_shipment_runtime:runtime-local-dev@postgres.aegis-data.svc.cluster.local:5432/aegis
+            - name: NATS_URL
+              value: nats://nats.aegis-data.svc.cluster.local:4222
+            - name: AEGIS_CONSUME_IN_PROCESS
+              value: "1"
+            - name: AEGIS_CONSUMER_NAME
+              value: aegis-shipment
+            - name: OTEL_SERVICE_NAME
+              value: aegis-shipment
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://otel-collector.aegis-platform.svc.cluster.local:4317
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          startupProbe:
+            grpc:
+              port: 50051
+            periodSeconds: 2
+            failureThreshold: 30
+          # Readiness reflects dependencies: the database and the broker. A pod
+          # that cannot reach its database should not receive traffic.
+          readinessProbe:
+            grpc:
+              port: 50051
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          # Liveness must NOT check a dependency. If it did, a database outage
+          # would restart every pod and turn a degradation into an outage that
+          # outlives the database's own recovery. The gRPC health service reports
+          # process liveness, which is what this probe asks.
+          livenessProbe:
+            grpc:
+              port: 50051
+            periodSeconds: 15
+            timeoutSeconds: 2
+            failureThreshold: 3
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: aegis-shipment
+  labels:
+    app.kubernetes.io/name: aegis-shipment
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: aegis-shipment
+  ports:
+    - name: grpc
+      port: 50051
+      targetPort: 50051
+      protocol: TCP
+    - name: metrics
+      port: 9090
+      targetPort: 9090
+      protocol: TCP
