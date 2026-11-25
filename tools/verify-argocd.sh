@@ -311,8 +311,8 @@ chk = ->(cond, msg) { failures << msg unless cond }
   # while disagreeing with the controller.
   auto_dirs = auto.dig("spec", "generators", 0, "git", "directories")
   manual_dirs = manual.dig("spec", "generators", 0, "git", "directories")
-  chk.(auto_dirs == [{ "path" => "overlays/*", "exclude" => true }, { "path" => "overlays/prod-sim" }],
-       "auto generator changed shape: #{auto_dirs.inspect}. Expected overlays/* minus prod-sim")
+  chk.(auto_dirs == [{ "path" => "overlays/dev" }, { "path" => "overlays/staging" }],
+       "auto generator changed shape: #{auto_dirs.inspect}. Expected overlays/dev and overlays/staging, enumerated")
   chk.(manual_dirs == [{ "path" => "overlays/prod-sim" }],
        "manual generator changed shape: #{manual_dirs.inspect}. Expected overlays/prod-sim only")
 

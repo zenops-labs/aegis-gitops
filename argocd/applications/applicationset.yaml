@@ -56,9 +56,9 @@
 # asserts that the two rendered results agree on all of it, so a fix applied to
 # one and not the other fails the check rather than shipping.
 #
-# The generator is a git **directory** generator over `overlays/*`, filtered to
-# the sets each ApplicationSet owns. Read why a directory generator rather than
-# a list or a files generator in the header of the first ApplicationSet.
+# The generator is a git **directory** generator. Each ApplicationSet names the
+# directories it owns, enumerated, for the measured reason recorded under the
+# first generator below.
 
 ---
 # 1. The auto-synced environments: dev and staging.
@@ -67,10 +67,11 @@
 # a human, and a manual `kubectl edit` is reverted within one reconcile. That is
 # correct for iteration and for a promotion target that should track `main`.
 #
-# The generator excludes `prod-sim` by name. Excluding the special case is
-# clearer than enumerating the common ones: when `overlays/canary/` appears it
-# lands here automatically, which is the right default (a new environment
-# should need a deliberate change to become manual, not to become automated).
+# The two paths are listed rather than derived by excluding prod-sim from
+# `overlays/*`; the header records why that exclusion measured zero results.
+# The consequence to keep in mind: a new overlay is NOT picked up here until it
+# is added to this list, so "the environment is missing" is the failure mode of
+# forgetting, and it is a visible one.
 apiVersion: argoproj.io/v1alpha1
 kind: ApplicationSet
 metadata:
@@ -88,9 +89,20 @@ spec:
         repoURL: http://git-daemon.argocd.svc:9418/served.git
         revision: HEAD
         directories:
-          - path: overlays/*
-            exclude: true
-          - path: overlays/prod-sim
+          # Measured: a list of `overlays/*` marked exclude plus a re-add of
+          # `overlays/prod-sim` generates ZERO applications. Argo CD applies the
+          # exclusion set after the include set, so a wildcard excluded with a
+          # narrower entry re-added yields nothing — the generator reports
+          # "All applications have been generated successfully" with count 0,
+          # which is the quietest possible failure.
+          #
+          # So the paths are enumerated. That costs one line per environment and
+          # makes the auto-sync set explicit, which is a better trade than a
+          # clever exclusion that silently produces nothing. A new environment
+          # is one line here; leaving it out means it is not deployed at all,
+          # which is a visible absence rather than a silent wrong state.
+          - path: overlays/dev
+          - path: overlays/staging
 
   # Do not delete Application objects whose generated path disappeared until a
   # human looks. A typo in a directory name should cause a visible orphan, not
