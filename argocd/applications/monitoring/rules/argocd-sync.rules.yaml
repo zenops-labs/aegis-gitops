@@ -68,20 +68,34 @@ groups:
 
       # Drift that nobody has promoted. prod-sim is excluded because manual
       # sync makes OutOfSync its normal resting state (see applicationset.yaml).
-      # The exclusion is by label — alert_on_drift — which the ApplicationSet
-      # sets to "false" only on prod-sim, so the rule and the ApplicationSet
-      # agree by construction rather than by a hard-coded name in two places.
       #
-      # Two labels must be exported for this to work, and both are set in
-      # bootstrap/values.yaml under
-      # controller.metrics.applicationLabels: `alert_on_drift` and
-      # `environment`. Without them the match is empty and this alert silently
-      # never fires — which looks identical to a healthy cluster.
+      # The exclusion is by label, and the label is on a DIFFERENT metric than
+      # the one carrying sync_status. Measured on this cluster:
+      #
+      #   argocd_app_info{sync_status="OutOfSync", name="prod-sim", ...} 1
+      #   argocd_app_labels{label_alert_on_drift="false", label_environment=
+      #     "prod-sim", name="prod-sim", ...} 1
+      #
+      # `--metrics-application-labels` populates argocd_app_labels only; it does
+      # NOT widen argocd_app_info. So the two are joined on name/namespace with
+      # `and on (...)`. Getting this wrong is silent: a selector on a label the
+      # metric does not carry matches nothing, and an alert that never fires is
+      # indistinguishable from a healthy cluster.
+      #
+      # argocd_app_labels is opt-in, so if the controller is ever started
+      # without `--metrics-application-labels=alert_on_drift` this alert stops
+      # firing for the same silent reason. ArgoCdMetricsAbsent would not catch
+      # that, because argocd_app_info would still be present. That gap is
+      # recorded in monitoring/README.md rather than papered over.
       - alert: ArgoCdAppDrifted
         expr: |
-          max by (name, environment) (
-            argocd_app_info{sync_status="OutOfSync", alert_on_drift="true"}
-          ) > 0
+          (
+            argocd_app_info{sync_status="OutOfSync"} > 0
+          )
+          and on (name, namespace)
+          (
+            argocd_app_labels{label_alert_on_drift="true"} > 0
+          )
         for: 15m
         labels:
           severity: info
