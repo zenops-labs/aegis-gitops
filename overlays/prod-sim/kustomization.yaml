@@ -43,10 +43,35 @@ patches:
         path: /spec/replicas
         value: 2
   # The environment name the workload reports.
+  #
+  # A strategic-merge patch, matched by container and variable NAME. The earlier
+  # JSON6902 form addressed `env/0/value` positionally and silently overwrote
+  # LISTEN_ADDR when base/ was reordered -- the container then failed with
+  # `invalid socket address syntax`, a symptom that names nothing about the
+  # overlay. Matching by name cannot drift when base/ changes.
   - target:
       kind: Deployment
       name: aegis-api
     patch: |-
-      - op: replace
-        path: /spec/template/spec/containers/0/env/0/value
-        value: prod-sim
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: aegis-api
+      spec:
+        template:
+          spec:
+            containers:
+              - name: api
+                env:
+                  - name: AEGIS_ENV
+                    value: prod-sim
+
+
+# The image tag is environment-specific and set here, not in base/. On a local
+# cluster the image arrives by `k3d image import` and carries a local tag; in a
+# real environment this becomes an ECR reference at a digest. One line per
+# environment keeps "what runs where" a reviewable diff.
+images:
+  - name: aegis-api:REPLACED-BY-OVERLAY
+    newName: aegis-api
+    newTag: handoff

@@ -8,4 +8,5 @@ resources:
   - 00-default-deny.yaml
   - 10-allow-dns.yaml
   - 20-allow-telemetry.yaml
+  - 25-allow-api-to-shipment.yaml
   - 30-allow-data.yaml

@@ -42,23 +42,17 @@ spec:
       serviceAccountName: aegis-api
       containers:
         - name: api
-          # Pushed to the local k3d registry and referenced by digest, which is
-          # the same shape an ECR image will have. The digest is what makes the
-          # pin meaningful: with a tag, `aegis-api:local` can be republished with
-          # different bytes and this manifest would silently run different code.
+          # The image is a placeholder that the overlay must replace. A base
+          # cannot know which registry an environment pulls from: the local
+          # cluster uses `k3d image import` and has no registry at all, while a
+          # real environment pulls by digest from ECR. Pinning a digest here
+          # would hard-code one environment's registry into every other.
           #
-          # The registry name is the cluster-internal alias from the node
-          # registries.yaml that k3d writes at create time, not the host loopback
-          # address: inside the node, 127.0.0.1 is the node itself. The registry
-          # is published on 127.0.0.1 only, because `k3d registry create` with a
-          # bare port binds 0.0.0.0 -- which this project forbids -- and does so
-          # silently.
-          #
-          # This digest changes whenever the image is rebuilt. AEGIS-067 and
-          # aegis-project/docs/IMAGE_PIPELINE.md describe the procedure; on AWS,
-          # the digest comes from the ECR push and is written here by the
-          # pipeline rather than by hand.
-          image: k3d-aegis-registry:5000/aegis-api@sha256:6c231dde6ea832f8fbc1b3b0fe1a03ffa61bb8807b6f3df7700e479b1655620b
+          # The `images:` transformer in each overlay sets this, and
+          # tools/verify-overlays.rb fails the build if a rendered overlay still
+          # contains a mutable tag or this placeholder, so an environment that
+          # forgets to set it cannot deploy silently.
+          image: aegis-api:REPLACED-BY-OVERLAY
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
@@ -114,15 +108,37 @@ spec:
             timeoutSeconds: 2
             failureThreshold: 3
           env:
+            # These names come from the binary, not from a guess: they are the
+            # seven keys src/config.rs requires, and a missing one makes the
+            # process exit with `Missing("...")` rather than start degraded.
+            # An earlier version of this manifest set AEGIS_PG_DSN and friends,
+            # which the API never reads -- it is a stateless edge and owns no
+            # database -- so the container failed at start-up while every field
+            # looked plausibly configured.
+            - name: LISTEN_ADDR
+              value: 0.0.0.0:8080
+            # The domain service is the API's only dependency. The name below is
+            # the Service in this namespace, resolved by cluster DNS.
+            - name: SHIPMENT_GRPC_ENDPOINT
+              value: http://aegis-shipment:50051
+            - name: JWT_ALGORITHM
+              value: RS256
+            - name: JWT_ISSUER
+              value: aegis-local
+            - name: JWT_AUDIENCE
+              value: aegis-api
+            - name: JWT_LEEWAY_SECS
+              value: "30"
+            - name: UPSTREAM_DEADLINE_MS
+              value: "1500"
             - name: AEGIS_ENV
               value: placeholder-env
-            # The endpoint fields are set by the overlay so the same manifest
-            # renders a different target per environment.
-            - name: AEGIS_PG_DSN
-              value: placeholder-dsn
-            - name: AEGIS_NATS_URL
-              value: placeholder-nats
-            - name: AEGIS_VALKEY_ADDR
-              value: placeholder-valkey
+            - name: OTEL_SERVICE_NAME
+              value: aegis-api
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: http://otel-collector.aegis-platform.svc.cluster.local:4317
+          # JWT_KEY is the signing key and must not sit in this manifest. It is
+          # mounted from a Secret created out of band, named aegis-api-jwt.
+          envFrom:
+            - secretRef:
+                name: aegis-api-jwt

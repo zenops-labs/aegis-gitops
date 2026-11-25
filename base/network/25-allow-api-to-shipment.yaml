@@ -1,0 +1,58 @@
+# Service-to-service gRPC inside the namespace.
+#
+# `default-deny-all` denies ingress and egress for every pod, so the aegis-api →
+# aegis-shipment call on 50051 was blocked and aegis-api reported `not ready`.
+# Readiness was correct: the dependency really was unreachable.
+#
+# Both directions are required and for different reasons:
+#   - egress from api lets it open the connection;
+#   - ingress to shipment lets the SYN arrive.
+# Missing either produces a timeout that looks identical from the client, which
+# is why both are explicit rather than one broad allow.
+#
+# Two peers per rule again, for the same pre-DNAT reason documented in
+# 30-allow-data.yaml: a client dials the Service ClusterIP, and Cilium evaluates
+# policy before the DNAT to a backend pod IP. The podSelector peer alone is not
+# enough when the caller resolves a Service name.
+#
+# Scoped to this namespace and this port. A general intra-namespace allow would
+# remove the reason default-deny exists.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-api-to-shipment-egress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: aegis-api
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: aegis-shipment
+        - ipBlock:
+            cidr: 10.43.203.178/32
+      ports:
+        - protocol: TCP
+          port: 50051
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-api-to-shipment-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: aegis-shipment
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: aegis-api
+      ports:
+        - protocol: TCP
+          port: 50051
