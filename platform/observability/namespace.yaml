@@ -1,0 +1,17 @@
+# The platform namespace. ADR-0008 names it and ADR-0010 puts the observability
+# stack in it.
+#
+# Pod Security Standards `restricted` is enforced here exactly as in the
+# environment namespaces. Every workload in platform/observability is written to
+# satisfy it. If one cannot, the answer is an owned exception with an expiry
+# date, not a weaker label on the namespace.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: aegis-platform
+  labels:
+    project: aegis
+    owner: platform
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted

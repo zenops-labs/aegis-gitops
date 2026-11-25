@@ -1,0 +1,102 @@
+# Egress to the Kubernetes API.
+#
+# Required by both clients in this namespace: Prometheus's service discovery is a
+# reflector against the API, and kube-state-metrics is an API watcher. Without
+# this rule both time out, and because `allow-egress-dns` selects every pod for
+# egress, "no rule for the API" means "the API is denied", not "unaffected".
+#
+# WHY THE SERVICE CIDR AND PORT 443, WHICH IS NOT WHAT THE CLIENT LOG SAYS. The
+# client dials 10.43.0.1:443 and the log reports a timeout to that address.
+# Cilium evaluates egress policy on the pre-DNAT destination, which is that
+# Service VIP — not the 172.22.0.3:6443 node address the packet becomes
+# afterwards, and not a pod identity that a `namespaceSelector` could match.
+#
+# Three earlier versions of this rule were wrong and each failed the same way,
+# with an i/o timeout rather than a permission error:
+#   - kube-system + 6443     (the address after DNAT, never evaluated)
+#   - default + 443          (the Service object's namespace, not its VIP)
+#   - ipBlock 172.22.0.0/16  (the node network, again post-DNAT)
+# `cilium-dbg monitor --type drop` showed the truth:
+#   10.42.0.93:44888 -> 10.43.0.1:443 tcp SYN  Policy denied
+#
+# Verified on a live cluster: adding this exact allow turned api=000 into 401.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-kubernetes-api
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values: [prometheus, kube-state-metrics]
+  policyTypes:
+    - Egress
+  egress:
+    # The cluster Service CIDR on the HTTPS port. Scoped to the Service range
+    # rather than 0.0.0.0/0 so the API remains the only thing reachable here,
+    # and 443 rather than 6443 because 443 is what is evaluated.
+    - to:
+        - ipBlock:
+            cidr: 10.43.0.0/16
+      ports:
+        - protocol: TCP
+          port: 443
+---
+# Prometheus evaluating rules and delivering alerts.
+#
+# A rule can evaluate perfectly and the notification still never arrive, because
+# Prometheus cannot reach Alertmanager. That failure is invisible in the
+# Prometheus UI, which shows the alert as firing, and it is exactly what happened
+# on the live cluster: TelemetryIngressDown showed state=firing in Prometheus and
+# Alertmanager held zero alerts.
+#
+# The podSelector alone cannot carry this, for the now-familiar reason: the client
+# dials `alertmanager.aegis-platform.svc` and policy is evaluated on the Service
+# VIP before DNAT. The ipBlock twin is what actually delivers the notification.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-prometheus-alertmanager
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: prometheus
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: alertmanager
+      ports:
+        - protocol: TCP
+          port: 9093
+    - to:
+        - ipBlock:
+            cidr: 10.43.0.0/16
+      ports:
+        - protocol: TCP
+          port: 9093
+---
+# The receiving half of alert delivery. `default-deny-all` denies ingress, so
+# Alertmanager must name its one legitimate client or every notification is
+# dropped at the target while Prometheus reports the alert as firing.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-ingress-alertmanager
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: alertmanager
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+      ports:
+        - protocol: TCP
+          port: 9093

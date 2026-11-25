@@ -1,0 +1,14 @@
+apiVersion: 1
+providers:
+  - name: aegis
+    orgId: 1
+    folder: Aegis
+    # `false`: an unsaved dashboard in the UI is not persisted anywhere, so
+    # UI edits are visibly lost on restart rather than silently diverging
+    # from Git. Dashboards are edited in Git and reloaded every 10s.
+    allowUiUpdates: false
+    disableDeletion: true
+    updateIntervalSeconds: 10
+    options:
+      path: /var/lib/grafana/dashboards
+      foldersFromFilesStructure: false

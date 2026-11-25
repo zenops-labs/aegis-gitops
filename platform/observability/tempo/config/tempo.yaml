@@ -1,0 +1,54 @@
+stream_over_http_enabled: true
+
+server:
+  http_listen_port: 3200
+  log_level: info
+
+distributor:
+  receivers:
+    otlp:
+      protocols:
+        grpc:
+          endpoint: 0.0.0.0:4317
+        http:
+          endpoint: 0.0.0.0:4318
+
+ingester:
+  # Bounds the in-memory trace buffer. Without it a burst of large traces OOMs
+  # the pod before any block reaches disk.
+  max_block_bytes: 50000000
+  max_block_duration: 5m
+
+compactor:
+  # 24h is ADR-0010 decision 2. Tempo's own default is 0, meaning keep forever;
+  # on an emptyDir that is a volume that fills until the pod is evicted, and the
+  # retention claim in the ADR becomes false.
+  compaction:
+    block_retention: 24h
+
+# The retention the storage backend enforces on top of the compactor's window.
+storage:
+  trace:
+    backend: local
+    local:
+      path: /var/tempo/traces
+    wal:
+      path: /var/tempo/wal
+    blocklist_poll: 5m
+
+metrics_generator:
+  registry:
+    external_labels:
+      cluster: aegis-local
+  # RED metrics derived from the traces themselves, which is what lets a
+  # dashboard show a trace count beside a request count.
+  processor:
+    service_graphs: {}
+    span_metrics: {}
+  storage:
+    path: /var/tempo/generator/wal
+
+overrides:
+  defaults:
+    metrics_generator:
+      processors: [service-graphs, span-metrics]

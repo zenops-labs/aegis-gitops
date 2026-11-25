@@ -33,6 +33,10 @@ readonly API_PORT="${API_PORT:-127.0.0.1:6550}"
 # Traefik and ServiceLB are disabled deliberately (D-103): ingress is an unmade
 # decision (ADR-0006), and a k3s LoadBalancer means svclb pods and a resource
 # that would be billable in a cloud.
+#
+# metrics-server is deliberately NOT disabled. It is the only thing that makes
+# `kubectl top` work, and measured memory is the number the rest of this phase
+# depends on. Its footprint is bounded in infra/local/metrics-server.
 readonly DISABLE_PACKAGES="traefik,servicelb"
 
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -74,7 +78,6 @@ create_cluster() {
     --k3s-arg "--disable-network-policy@server:*" \
     --k3s-arg "--disable=traefik@server:*" \
     --k3s-arg "--disable=servicelb@server:*" \
-    --k3s-arg "--disable=metrics-server@server:*" \
     --k3s-arg "--disable=local-storage@server:*" \
     --wait
 }

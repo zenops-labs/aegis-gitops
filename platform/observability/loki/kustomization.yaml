@@ -1,0 +1,23 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Stated here as well as in the parent so this directory can be applied on its
+# own. Without it, `kubectl apply -k platform/observability/networkpolicy` sends
+# namespace-scoped objects to `default`, which is not ours and has no quota or
+# default-deny policy — and the apply reports success while doing it.
+namespace: aegis-platform
+
+resources:
+  - loki.yaml
+
+# Generated from loki-config.yaml so a config change changes the ConfigMap name
+# and the Deployment's checksum annotation, which is what actually restarts the
+# pod. A literal ConfigMap plus a hand-edited annotation is the step people
+# forget, and its failure mode is silent: config in Git, old config in memory.
+configMapGenerator:
+  - name: loki-config
+    files:
+      - config/loki.yaml
+    options:
+      labels:
+        app.kubernetes.io/name: loki

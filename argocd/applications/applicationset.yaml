@@ -1,0 +1,247 @@
+# One Application per environment, generated from the directories on disk.
+#
+# Two ApplicationSets, not one. That needs justifying, because "why not one" is
+# the obvious question.
+#
+# The reason is a hard limitation of Go templates in ApplicationSet: templates
+# apply **per string field**, and an object field cannot be templated at all.
+# `automated:` is an object. So "auto-sync for dev and staging, none for
+# prod-sim" cannot be expressed as a conditional inside one template — the
+# documented limitation is "using control keywords across fields", and the
+# controller rejects the whole file with `error converting YAML to JSON` before
+# any generator runs. That was measured on this cluster, not assumed.
+#
+# The alternatives and why they lost:
+#
+#   - One ApplicationSet with `automated` always on, and a manual-sync override
+#     patched onto prod-sim afterwards. Rejected: it needs a second manifest to
+#     correct the first, and the correction is invisible in a diff.
+#   - One ApplicationSet with a directory exclude list and two specs. Rejected:
+#     ApplicationSet has no "two templates" construct; it would be two objects
+#     anyway, just mislabelled as one.
+#   - A generator that emits `automated` as a string and `tpl`s it into
+#     syncPolicy. Rejected: syncPolicy is an object field, so this hits the same
+#     wall.
+#
+# ## The repoURL appears four times, and that is a known cost
+#
+# Two ApplicationSets, each with the URL in the generator AND in the template
+# source, makes four occurrences of one fact. A YAML alias would share it within
+# one document, but these are separate documents and the root Application
+# applies them as separate objects; kustomize could substitute it, but the root
+# Application reads this directory as plain files, not a kustomization.
+#
+# The mitigation is not clever indirection, it is a check:
+# tools/verify-argocd.sh asserts that all four values are identical and that
+# they name either the GitHub repository or the lab source, so a stale URL in
+# one of the four fails the build rather than producing one Application that
+# silently cannot fetch.
+#
+# ## Which URL, and why it is not the GitHub one here
+#
+# The URL below is the in-cluster lab source from argocd/lab/git-daemon.yaml,
+# not `https://github.com/zenops-labs/aegis-gitops.git`. This repository is
+# local-only by policy, so the GitHub remote has no Argo CD manifests and every
+# generator fails with "authentication required: Repository not found" —
+# measured on this cluster.
+#
+# Moving to the real remote is a four-line change in this file plus removing the
+# URL from project.yaml and deleting argocd/lab/, and it should be done as one
+# commit once the manifests are pushed. Until then the lab source is what makes
+# the promotion, drift and rollback behaviour observable at all.
+#
+# So: the same template body twice, differing in exactly one field. The
+# duplication is real and is confined to `automated`. Everything else — source,
+# destination, sync options, retry, labels — is identical, and the verify script
+# asserts that the two rendered results agree on all of it, so a fix applied to
+# one and not the other fails the check rather than shipping.
+#
+# The generator is a git **directory** generator. Each ApplicationSet names the
+# directories it owns, enumerated, for the measured reason recorded under the
+# first generator below.
+
+---
+# 1. The auto-synced environments: dev and staging.
+#
+# Auto-sync with prune and selfHeal. A merged change reaches the cluster without
+# a human, and a manual `kubectl edit` is reverted within one reconcile. That is
+# correct for iteration and for a promotion target that should track `main`.
+#
+# The two paths are listed rather than derived by excluding prod-sim from
+# `overlays/*`; the header records why that exclusion measured zero results.
+# The consequence to keep in mind: a new overlay is NOT picked up here until it
+# is added to this list, so "the environment is missing" is the failure mode of
+# forgetting, and it is a visible one.
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: aegis-environments-auto
+  namespace: argocd
+  labels:
+    project: aegis
+    owner: platform
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+
+  generators:
+    - git:
+        repoURL: http://git-daemon.argocd.svc:9418/served.git
+        revision: HEAD
+        directories:
+          # Measured: a list of `overlays/*` marked exclude plus a re-add of
+          # `overlays/prod-sim` generates ZERO applications. Argo CD applies the
+          # exclusion set after the include set, so a wildcard excluded with a
+          # narrower entry re-added yields nothing — the generator reports
+          # "All applications have been generated successfully" with count 0,
+          # which is the quietest possible failure.
+          #
+          # So the paths are enumerated. That costs one line per environment and
+          # makes the auto-sync set explicit, which is a better trade than a
+          # clever exclusion that silently produces nothing. A new environment
+          # is one line here; leaving it out means it is not deployed at all,
+          # which is a visible absence rather than a silent wrong state.
+          - path: overlays/dev
+          - path: overlays/staging
+
+  # Do not delete Application objects whose generated path disappeared until a
+  # human looks. A typo in a directory name should cause a visible orphan, not
+  # a silent teardown of an environment.
+  syncPolicy:
+    preserveResourcesOnDeletion: false
+
+  template:
+    metadata:
+      # The Application name is the directory name. `overlays/dev` becomes
+      # `dev`, which is also the namespace suffix, so one identity flows through
+      # template, namespace and metric label.
+      name: '{{ .path.basename }}'
+      namespace: argocd
+      labels:
+        project: aegis
+        owner: platform
+        environment: '{{ .path.basename }}'
+        # Exported to Prometheus; see bootstrap/values.yaml. Constant "true"
+        # here because every path this generator emits is auto-synced.
+        alert_on_drift: "true"
+      annotations:
+        aegis.io/overlay-path: '{{ .path.path }}'
+    spec:
+      project: aegis
+      source:
+        repoURL: http://git-daemon.argocd.svc:9418/served.git
+        targetRevision: HEAD
+        path: '{{ .path.path }}'
+        kustomize: {}
+      destination:
+        server: https://kubernetes.default.svc
+        # The overlay's own `namespace:` field already pins every resource's
+        # namespace and refuses to render without it. This destination is the
+        # namespace Argo CD attributes the Application to, and it must match.
+        namespace: 'aegis-{{ .path.basename }}'
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+          allowEmpty: false
+        syncOptions:
+          - CreateNamespace=false
+          - ServerSideApply=true
+          - FailOnSharedResource=true
+        retry:
+          limit: 3
+          backoff:
+            duration: 10s
+            factor: 2
+            maxDuration: 2m
+
+---
+# 2. The manual environment: prod-sim.
+#
+# Identical to the block above except for three things, all of them the point:
+#
+#   - the generator includes only `overlays/prod-sim`
+#   - there is no `automated` block, so Argo CD prepares a change and waits
+#   - `alert_on_drift` is "false", because OutOfSync is this environment's
+#     normal resting state and an alert on the normal state is an alert people
+#     learn to ignore
+#
+# Why prod-sim is manual.
+#
+# It is the environment the promotion and rollback exercises run in, and the
+# exercise is only real if the change does not happen by itself. With auto-sync
+# off:
+#
+#   - Merging to `main` changes Git and nothing else. Argo CD reports
+#     `OutOfSync` and leaves it. The gap between "merged" and "deployed" becomes
+#     something a person has to close, which is the gap a promotion approval is
+#     about.
+#   - Drift stays visible long enough to be examined. With selfHeal on, a
+#     `kubectl edit` is reverted within a minute and the evidence is gone before
+#     anyone looks at it. That is the demonstration ADR-0005 decision 5 asks for.
+#   - Rollback is two deliberate acts with a measurement between them, not a
+#     race against a controller.
+#
+# What this does NOT mean: prod-sim is not "safe" because it is manual. The
+# cluster is local, the namespaces sit on one node, and ADR-0008 calls this soft
+# isolation. Manual sync buys a decision point, not protection.
+#
+# What it costs: nothing in prod-sim recovers on its own. If a commit is wrong
+# and nobody syncs, prod-sim stays behind — correct, and it means "is prod-sim
+# current?" is a question Git cannot answer without asking Argo CD.
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: aegis-environments-manual
+  namespace: argocd
+  labels:
+    project: aegis
+    owner: platform
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+
+  generators:
+    - git:
+        repoURL: http://git-daemon.argocd.svc:9418/served.git
+        revision: HEAD
+        directories:
+          - path: overlays/prod-sim
+
+  syncPolicy:
+    preserveResourcesOnDeletion: false
+
+  template:
+    metadata:
+      name: '{{ .path.basename }}'
+      namespace: argocd
+      labels:
+        project: aegis
+        owner: platform
+        environment: '{{ .path.basename }}'
+        alert_on_drift: "false"
+      annotations:
+        aegis.io/overlay-path: '{{ .path.path }}'
+        aegis.io/promotion: deliberate-manual-sync
+    spec:
+      project: aegis
+      source:
+        repoURL: http://git-daemon.argocd.svc:9418/served.git
+        targetRevision: HEAD
+        path: '{{ .path.path }}'
+        kustomize: {}
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: 'aegis-{{ .path.basename }}'
+      syncPolicy:
+        # No `automated`. Deliberate: promotion here is an act, not a merge.
+        syncOptions:
+          - CreateNamespace=false
+          - ServerSideApply=true
+          - FailOnSharedResource=true
+        retry:
+          limit: 3
+          backoff:
+            duration: 10s
+            factor: 2
+            maxDuration: 2m

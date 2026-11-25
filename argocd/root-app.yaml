@@ -1,0 +1,76 @@
+# Root Application — the app-of-apps entry point.
+#
+# This is the only Argo CD object a human applies. Everything else in the
+# cluster, including the ApplicationSet that creates the per-environment
+# Applications, is applied by the controller after this object exists. That is
+# the property the root Application buys: one apply bootstraps the cluster, and
+# from that moment Git is the only source of deployed state.
+#
+# Applied once, by hand, with:
+#   kubectl apply -f argocd/root-app.yaml
+#
+# Why this is not in `argocd/applications/` alongside the rest: if it were, it
+# would have to describe itself, which makes the bootstrap circular. It is a
+# single, deliberately small file that names the directory it owns.
+#
+# Auto-sync is ON here, and that is not a contradiction of the prod-sim rule.
+# This Application manages only other Application objects, in the argocd
+# namespace. Those objects are not workloads; what they deploy is governed by
+# their own syncPolicy. If the root Application were manual, a new environment
+# would silently never appear, which is a worse failure than a prompt sync.
+
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: root
+  namespace: argocd
+  labels:
+    project: aegis
+    owner: platform
+  finalizers:
+    # Deleting the root deletes the Applications it owns. Without this the
+    # ApplicationSet and every generated Application survive the root and keep
+    # syncing, which is the confusing half-deleted state this finalizer avoids.
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: aegis
+  source:
+    repoURL: https://github.com/zenops-labs/aegis-gitops.git
+    targetRevision: HEAD
+    # A bare directory, not a kustomization, and that is deliberate.
+    #
+    # `argocd/applications/applicationset.yaml` is a Go template: its `{{- if }}`
+    # directives are not valid YAML in isolation. Argo CD renders the template
+    # itself before applying the result, but `kubectl kustomize` cannot, so a
+    # kustomization over this directory fails at render time (measured:
+    # "MalformedYAMLError: line 66: could not find expected ':'").
+    #
+    # Argo CD with `directory.recurse: false` applies every YAML file in the
+    # directory, in filename order, and the template is rendered per
+    # generator. No kustomization is needed or wanted here.
+    path: argocd/applications
+    directory:
+      # Flat, not recursive: the monitoring rules live one level down and are
+      # not Kubernetes objects, so a recursive scan would try to apply them.
+      recurse: false
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: argocd
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+      allowEmpty: false
+    syncOptions:
+      - ServerSideApply=true
+      - FailOnSharedResource=true
+      # CreateNamespace is off: the argocd namespace is created by the chart
+      # install, and a root Application that creates its own namespace would be
+      # ordering a dependency on itself.
+      - CreateNamespace=false
+    retry:
+      limit: 5
+      backoff:
+        duration: 5s
+        factor: 2
+        maxDuration: 3m

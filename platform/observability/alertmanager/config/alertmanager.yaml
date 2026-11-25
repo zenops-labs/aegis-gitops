@@ -1,0 +1,48 @@
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: default
+  group_by: [alertname, namespace]
+  # A 30s group_wait keeps the first alert visible while the evaluation
+  # settles; group_interval and repeat_interval bound how often an unresolved
+  # alert re-notifies.
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    # Page-grade: a user-visible failure right now. Routed separately so that
+    # enabling a real notifier for pages cannot accidentally also page on a
+    # lab-only warning.
+    - matchers: [severity = "critical"]
+      receiver: critical
+      continue: false
+    # The GitOps sync alert has its own route because its first action is a
+    # different one: read the controller, not the service.
+    - matchers: [alertname = "GitOpsSyncFailed"]
+      receiver: platform
+      continue: false
+    - matchers: [severity = "warning"]
+      receiver: warning
+      continue: false
+
+receivers:
+  # The default receiver is the null receiver: an alert that matches no route
+  # must not be silently dropped, so it stays visible in the Alertmanager UI and
+  # is deliberately not sent anywhere yet. There is no on-call (TELEMETRY.md 7);
+  # a webhook to nothing would look configured while pages went nowhere.
+  - name: default
+  - name: critical
+  - name: warning
+  - name: platform
+
+# Suppression that prevents the classic double page: if the GitOps sync has
+# failed for an environment, every warning about a service in that environment is
+# a consequence of it and is suppressed until the sync is fixed.
+inhibit_rules:
+  - source_matchers: [alertname = "GitOpsSyncFailed"]
+    target_matchers: [severity = "warning"]
+    equal: [namespace]
+  - source_matchers: [alertname = "ServiceErrorBudgetBurn"]
+    target_matchers: [alertname = "AegisApiHighLatency"]
+    equal: [namespace]

@@ -1,0 +1,54 @@
+# Digest pins for the immutable image references that Argo CD renders.
+#
+# Why this file exists at all.
+#
+# Chart `argo-cd-10.19.0` renders every container as `repository:tag`. Its
+# templates contain no `digest` field — grepping the pulled chart for `digest`
+# in templates/*/*.yaml returns nothing — so `global.image.digest` is accepted
+# by `helm --values` and then silently discarded. A tag is not immutable, and
+# this repository's rule is digest, not tag.
+#
+# There are three honest ways to satisfy that rule with this chart:
+#   1. Copy the chart into this repository and patch it. Rejected: a vendored
+#      chart is a second source of truth that drifts from upstream, and nobody
+#      will re-review 40 templates.
+#   2. Pin with Kyverno `verifyImages`/`mutate` at admission. Correct for a
+#      real platform, but Kyverno is not installed (ADR-0007 is not accepted),
+#      and an admission dependency on the component that deploys everything is
+#      a bootstrap circularity.
+#   3. Record the tag-to-digest identity here, and assert it against the
+#      rendered output. Adopted. It does not make the manifest immutable —
+#      nothing at admission enforces it — but it makes the identity explicit,
+#      checkable, and reviewable, which is strictly more than an unverified tag.
+#
+# `tools/verify-argocd.sh` compares this table with what `helm template`
+# produces. A chart upgrade that changes an image without changing this file is
+# a hard failure, not a warning.
+#
+# Resolved 2026-11-25 from the registry manifest list (`Docker-Content-Digest`
+# of the multi-architecture index, which is what a node pulls from):
+#   quay.io/argoproj/argocd:v3.6.2
+#     https://quay.io/v2/argoproj/argocd/manifests/v3.6.2
+#   ecr-public.aws.com/docker/library/redis:8.6.4-alpine
+#     https://public.ecr.aws/v2/docker/library/redis/manifests/8.6.4-alpine
+#
+# Upstream-source note: the Redis repository is on ECR Public rather than
+# Docker Hub, and ECR Public may garbage-collect untagged digests. That is a
+# real reason to prefer a mirror for the cloud lab; it is recorded in
+# docs/ARGO-CD_INSTALL.md §6 rather than solved here.
+
+apiVersion: aegis.internal/v1
+kind: ImagePinTable
+metadata:
+  name: argocd-10.19.0
+  annotations:
+    aegis.io/chart: argo-cd
+    aegis.io/chart-version: "10.19.0"
+    aegis.io/app-version: v3.6.2
+    aegis.io/resolved: "2026-11-25"
+spec:
+  images:
+    - reference: quay.io/argoproj/argocd:v3.6.2
+      digest: sha256:bbcc3b6e79c5963439bdc5170f6e20a52365b41878133fac5ce8d6810d2641dc
+    - reference: ecr-public.aws.com/docker/library/redis:8.6.4-alpine
+      digest: sha256:8767d84b0adc89c37a352a17372a5e97bf21bb723890e244c212bb44b9f11177

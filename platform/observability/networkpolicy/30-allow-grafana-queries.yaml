@@ -1,0 +1,149 @@
+# Grafana reaching its three datasources.
+#
+# Separate from the collector's egress below because Grafana queries and the
+# collector writes are different flows with different owners: removing Grafana
+# must not break ingestion, and breaking ingestion must not look like a Grafana
+# fault.
+#
+# EVERY RULE HERE HAS AN ipBlock TWIN, and that is not redundancy. Egress policy
+# is evaluated on the pre-DNAT destination: a client that dials
+# `loki.aegis-platform.svc` is evaluated against the Service VIP (10.43.x.x), not
+# against the pod that backs it. A podSelector alone matches nothing, and the
+# failure is a connect timeout that looks like a dead backend. Verified on a live
+# cluster with `cilium-dbg monitor --type drop`.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-grafana-datasources
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: grafana
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+      ports:
+        - protocol: TCP
+          port: 9090
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: loki
+      ports:
+        - protocol: TCP
+          port: 3100
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: tempo
+      ports:
+        - protocol: TCP
+          port: 3200
+    - to:
+        - ipBlock:
+            cidr: 10.43.0.0/16
+      ports:
+        - protocol: TCP
+          port: 9090
+        - protocol: TCP
+          port: 3100
+        - protocol: TCP
+          port: 3200
+---
+# The collector is the only pod that writes to the stores. It is also the only
+# pod allowed to reach them, which means a compromised service cannot write fake
+# telemetry straight into Loki or Tempo.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-collector-backends
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: otel-collector
+  policyTypes:
+    - Egress
+  egress:
+    # Prometheus accepts the metrics pipeline over OTLP/HTTP on its own port.
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+      ports:
+        - protocol: TCP
+          port: 9090
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: loki
+      ports:
+        - protocol: TCP
+          port: 3100
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: tempo
+      ports:
+        - protocol: TCP
+          port: 4318
+    - to:
+        - ipBlock:
+            cidr: 10.43.0.0/16
+      ports:
+        - protocol: TCP
+          port: 9090
+        - protocol: TCP
+          port: 3100
+        - protocol: TCP
+          port: 4318
+---
+# The receiving half of Grafana's queries, and of the collector's writes.
+#
+# `default-deny-all` denies ingress too, so a target must allow its clients
+# explicitly. Prometheus already allows itself to scrape these pods in
+# 35-allow-scrape.yaml; Grafana and the collector are separate sources here, and
+# omitting them produced a connect timeout from Grafana to Tempo while
+# Prometheus reached the same pod successfully -- which is the tell that the
+# fault is the ingress allow, not the target.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-ingress-observability-queries
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values: [prometheus, loki, tempo]
+  policyTypes:
+    - Ingress
+  ingress:
+    # Grafana reads all three stores.
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: grafana
+      ports:
+        - protocol: TCP
+          port: 9090
+        - protocol: TCP
+          port: 3100
+        - protocol: TCP
+          port: 3200
+    # The collector writes metrics to Prometheus over OTLP/HTTP, and traces and
+    # logs to Tempo and Loki.
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: otel-collector
+      ports:
+        - protocol: TCP
+          port: 9090
+        - protocol: TCP
+          port: 3100
+        - protocol: TCP
+          port: 4318
