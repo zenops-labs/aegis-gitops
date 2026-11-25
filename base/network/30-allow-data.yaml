@@ -5,6 +5,28 @@
 # portable named port for another pod, so these are numeric: 5432 PostgreSQL,
 # 4222 NATS client, 6379 Valkey.
 #
+# TWO PEERS PER RULE, and both are required. This was found by test on
+# 2026-11-25 after a shipment pod could not reach its database:
+#
+#   1. The namespaceSelector + podSelector peer matches the backend pods
+#      directly. A client that dials a pod IP is admitted by this.
+#   2. The ipBlock peer matches the Service ClusterIP. A client that dials
+#      `postgres.aegis-data.svc.cluster.local` uses the VIP, and Cilium
+#      evaluates policy before the DNAT that would rewrite it to a pod IP,
+#      so peer 1 alone does not admit the VIP path.
+#
+# Measured from a pod in aegis-dev with only peer 1 present:
+#   nc -z 10.42.0.3:5432    (postgres pod IP)     -> REACHED
+#   nc -z 10.43.148.5:5432  (postgres Service IP) -> BLOCKED
+#
+# So the application, which resolves the Service name, was blocked while a
+# hand-dialled pod IP worked. That asymmetry is why this was hard to see.
+#
+# The ClusterIPs are the aegis-data Service addresses and change if the
+# Services are recreated. They are recorded in
+# aegis-project/docs/research/LOCAL_CLUSTER_CAPACITY.md. A ClusterIP that moves
+# breaks only the VIP path, which is exactly the symptom to look for.
+#
 # This allows *reaching* the shared data namespace, not reading another
 # environment's data. ADR-0008 decision 3 keeps per-environment database roles,
 # NATS credentials and cache prefixes; that separation is credential-level and
@@ -25,6 +47,9 @@ spec:
           podSelector:
             matchLabels:
               app.kubernetes.io/name: postgresql
+        # The Service VIP. See the header: Cilium evaluates policy pre-DNAT.
+        - ipBlock:
+            cidr: 10.43.148.5/32
       ports:
         - protocol: TCP
           port: 5432
@@ -45,6 +70,8 @@ spec:
           podSelector:
             matchLabels:
               app.kubernetes.io/name: nats
+        - ipBlock:
+            cidr: 10.43.118.70/32
       ports:
         - protocol: TCP
           port: 4222
