@@ -41,7 +41,7 @@ patches:
     patch: |-
       - op: add
         path: /spec/replicas
-        value: 1
+        value: 2
   # The environment name the workload reports.
   - target:
       kind: Deployment
