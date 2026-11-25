@@ -42,7 +42,23 @@ spec:
       serviceAccountName: aegis-api
       containers:
         - name: api
-          image: PLACEHOLDER_REGISTRY/aegis-api@sha256:0000000000000000000000000000000000000000000000000000000000000000  # placeholder digest — replace with the published one
+          # Pushed to the local k3d registry and referenced by digest, which is
+          # the same shape an ECR image will have. The digest is what makes the
+          # pin meaningful: with a tag, `aegis-api:local` can be republished with
+          # different bytes and this manifest would silently run different code.
+          #
+          # The registry name is the cluster-internal alias from the node
+          # registries.yaml that k3d writes at create time, not the host loopback
+          # address: inside the node, 127.0.0.1 is the node itself. The registry
+          # is published on 127.0.0.1 only, because `k3d registry create` with a
+          # bare port binds 0.0.0.0 -- which this project forbids -- and does so
+          # silently.
+          #
+          # This digest changes whenever the image is rebuilt. AEGIS-067 and
+          # aegis-project/docs/IMAGE_PIPELINE.md describe the procedure; on AWS,
+          # the digest comes from the ECR push and is written here by the
+          # pipeline rather than by hand.
+          image: k3d-aegis-registry:5000/aegis-api@sha256:6c231dde6ea832f8fbc1b3b0fe1a03ffa61bb8807b6f3df7700e479b1655620b
           imagePullPolicy: IfNotPresent
           ports:
             - name: http

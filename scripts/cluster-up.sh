@@ -18,6 +18,18 @@ readonly K3S_IMAGE="rancher/k3s:v1.35.5-k3s1@sha256:2074403abe1bded11ef3dde09d45
 
 readonly CLUSTER_NAME="${CLUSTER_NAME:-aegis}"
 readonly K3D_NETWORK="${K3D_NETWORK:-aegis}"
+
+# The registry is created by this script and attached to the cluster, because a
+# registry that exists only after cluster creation cannot be wired into k3s:
+# k3d writes the insecure-registry entry into the node's registries.yaml at
+# create time, and there is no supported way to add it afterwards. Without it
+# k3s insists on HTTPS and every pull fails with "server gave HTTP response to
+# HTTPS client".
+#
+# The port is bound to 127.0.0.1 deliberately. `k3d registry create` with a bare
+# port publishes on 0.0.0.0, which this project forbids, and it does so silently.
+readonly REGISTRY_NAME="${REGISTRY_NAME:-aegis-registry}"
+readonly REGISTRY_PORT="${REGISTRY_PORT:-5111}"
 readonly CILIUM_NAMESPACE="kube-system"
 readonly CILIUM_HELM_REPO="https://helm.cilium.io/"
 
@@ -74,6 +86,7 @@ create_cluster() {
     --api-port "${API_PORT}" \
     --servers 1 \
     --agents 0 \
+    --registry-use "${REGISTRY_NAME}" \
     --k3s-arg "--flannel-backend=none@server:*" \
     --k3s-arg "--disable-network-policy@server:*" \
     --k3s-arg "--disable=traefik@server:*" \
@@ -135,8 +148,25 @@ wait_ready() {
   log "cluster ready"
 }
 
+registry_exists() {
+  k3d registry list --no-headers 2>/dev/null | awk '{print $1}' | grep -qx "${REGISTRY_NAME}"
+}
+
+create_registry() {
+  if registry_exists; then
+    log "registry ${REGISTRY_NAME} already exists; leaving it alone"
+  else
+    log "creating registry ${REGISTRY_NAME} on 127.0.0.1:${REGISTRY_PORT}"
+    k3d registry create "${REGISTRY_NAME}" --port "127.0.0.1:${REGISTRY_PORT}"
+  fi
+}
+
 main() {
   require_tools
+
+  # The registry must exist before the cluster, or k3s gets no
+  # registries.yaml entry and every pull fails on the HTTPS/HTTP mismatch.
+  create_registry
 
   if cluster_exists; then
     log "cluster ${CLUSTER_NAME} already exists; leaving it alone"
