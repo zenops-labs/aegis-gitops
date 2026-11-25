@@ -86,7 +86,7 @@ patches:
 images:
   - name: aegis-api:REPLACED-BY-OVERLAY
     newName: aegis-api
-    newTag: handoff
+    newTag: join
   - name: aegis-shipment:REPLACED-BY-OVERLAY
     newName: aegis-shipment
     newTag: metrics

@@ -100,7 +100,7 @@ Dir.chdir(root)
       # fails. Remove the exception when the local cluster gains a registry.
       # A second local anchor for the domain service, which is imported the same
       # way. Both are removed together when a registry exists.
-      local_anchor = ["aegis-api:handoff", "aegis-shipment:metrics"].include?(img)
+      local_anchor = ["aegis-api:join", "aegis-shipment:metrics"].include?(img)
       chk(img.include?("@sha256:") || local_anchor,
           "#{c['name']} image is not a digest: #{img}", box)
       chk(!img.include?(":latest"), "#{c['name']} uses :latest", box)
