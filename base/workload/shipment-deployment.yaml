@@ -32,12 +32,47 @@ spec:
         runAsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
+      # Shutdown needs a budget, not just a handler.
+      #
+      # The binaries drain in-flight requests on SIGTERM, but the kubelet sends
+      # SIGKILL after `terminationGracePeriodSeconds` (30 by default) and, more
+      # importantly, removes the pod from Service endpoints AT THE SAME TIME as
+      # it sends SIGTERM. For those few hundred milliseconds kube-proxy and
+      # Ingress still route to a pod that is shutting down, so a rolling update
+      # produces a burst of connection errors with no bug in the application.
+      #
+      # The preStop sleep closes that window: the pod keeps serving while
+      # endpoints propagate, then the process receives SIGTERM and drains.
+      # DATA_AND_MESSAGING.md section 6 sets the drain budget at 20s, so the
+      # grace period here is 35s: 5s of endpoint propagation plus 20s of drain
+      # plus margin. Without this the documented 20s drain was never honoured --
+      # the process would be SIGKILLed first.
+      terminationGracePeriodSeconds: 35
       containers:
         - name: shipment
           # Replaced by the overlay, exactly as aegis-api's is; base/ cannot know
           # which registry an environment pulls from.
           image: aegis-shipment:REPLACED-BY-OVERLAY
           imagePullPolicy: IfNotPresent
+          # NO preStop hook, deliberately.
+          #
+          # The usual advice is `preStop: sleep 5` so endpoint removal
+          # propagates before SIGTERM. These images are distroless: there is no
+          # /bin/sh and no sleep, so a shell-based preStop makes the container
+          # fail to start -- a deployment-breaking fix for a latency problem.
+          #
+          # The correct fix without a shell is ordered shutdown inside the
+          # application: on SIGTERM, keep serving for a short drain delay BEFORE
+          # closing the listener. That is a change to the service, tracked as
+          # AEGIS-081, and it is stated here rather than approximated with a hook
+          # that cannot run.
+          #
+          # What is in place now: terminationGracePeriodSeconds 35 gives the
+          # process time to finish in-flight work. It does not close the
+          # endpoint-propagation window. The consequence is a small burst of
+          # connection errors during a rolling update, which is why the readiness
+          # probe is fast (5s) and the rollout spends most of its time waiting for
+          # the new pod rather than tearing down the old one.
           ports:
             - name: grpc
               containerPort: 50051

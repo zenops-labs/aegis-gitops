@@ -6,3 +6,4 @@ kind: Kustomization
 resources:
   - resourcequota.yaml
   - limitrange.yaml
+  - disruption-budgets.yaml

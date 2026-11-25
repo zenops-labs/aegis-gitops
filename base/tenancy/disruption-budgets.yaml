@@ -1,0 +1,40 @@
+# Disruption budgets for both services.
+#
+# Without a PDB, a node drain evicts every replica at once. On EKS that is not a
+# rare event: node group upgrades, spot reclamation and `kubectl drain` all
+# evict, and with two replicas and no budget the service is down for the whole
+# drain rather than reduced. On k3d with one server node the same is true, but a
+# drain is rare there, which is exactly why this was easy to miss locally.
+#
+# `maxUnavailable: 1` rather than `minAvailable: 1` because dev runs a single
+# replica: a percentage-based budget of 50% rounds to zero for one replica and
+# blocks the drain forever, which looks like a hung upgrade rather than a policy.
+# With maxUnavailable 1, dev can be fully drained (it has nothing to protect) and
+# staging/prod-sim of two replicas keep one serving.
+#
+# The trade-off is stated rather than hidden: dev tolerates total unavailability
+# during a drain, because it is a development namespace and the alternative
+# blocks cluster maintenance.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: aegis-api
+  labels:
+    app.kubernetes.io/name: aegis-api
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: aegis-api
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: aegis-shipment
+  labels:
+    app.kubernetes.io/name: aegis-shipment
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: aegis-shipment
