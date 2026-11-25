@@ -142,14 +142,39 @@ data:
         pipeline_stages:
           - cri: {}
         relabel_configs:
-          - source_labels: [__meta_kubernetes_pod_node_name]
-            target_label: __host__
+          # Labels must exist before a later rule references them, so the order
+          # here is load-bearing: derive namespace/pod/container, THEN build
+          # __path__ from them. Reversing it renders `/var/log/pods///*.log`,
+          # a path matching nothing, with no error at all.
           - source_labels: [__meta_kubernetes_namespace]
             target_label: namespace
           - source_labels: [__meta_kubernetes_pod_name]
             target_label: pod
-          - source_labels: [__meta_kubernetes_container_name]
+          - source_labels: [__meta_kubernetes_pod_container_name]
             target_label: container
+
+          # __path__ MUST be set explicitly. Without it every target reports
+          # "no path for target" and ships nothing, which is silently fatal:
+          # the DaemonSet runs, discovers all 21 targets, and Loki stays empty.
+          #
+          # The source label is `__meta_kubernetes_pod_uid` ALONE, and that is
+          # the whole trick. Promtail builds the target key (including __path__)
+          # from the meta labels before any of this file's relabel rules can
+          # write derived labels like `namespace` or `pod`, so a template
+          # referencing those renders them EMPTY -- producing
+          # `/var/log/pods///*.log`, a path that matches nothing, with no error.
+          # Two attempts at the multi-label form failed exactly that way.
+          #
+          # k3s/containerd layout:
+          #   /var/log/pods/<namespace>_<pod>_<uid>/<container>/<n>.log
+          # Globbed across the middle, which needs only the genuine meta label
+          # and still handles restarts that increment <n>.
+          - source_labels: [__meta_kubernetes_pod_uid]
+            target_label: __path__
+            replacement: /var/log/pods/*_$1/*/*.log
+
+          - source_labels: [__meta_kubernetes_pod_node_name]
+            target_label: __host__
           - source_labels: [__meta_kubernetes_pod_name]
             regex: promtail.*
             action: drop
