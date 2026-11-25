@@ -21,3 +21,6 @@ configMapGenerator:
     options:
       labels:
         app.kubernetes.io/name: loki
+
+resources:
+  - loki.yaml

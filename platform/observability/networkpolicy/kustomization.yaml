@@ -17,3 +17,4 @@ resources:
   - 35-allow-scrape.yaml
   - 40-allow-alert-delivery.yaml
   - 45-allow-kube-apiserver.yaml
+  - 50-allow-loki-ingest.yaml

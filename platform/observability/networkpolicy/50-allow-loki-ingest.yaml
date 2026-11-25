@@ -1,0 +1,69 @@
+# Ingress to Loki from the log shipper.
+#
+# Promtail runs in `aegis-logs` because it needs hostPath and root, which
+# `restricted` forbids. `aegis-platform` enforces `restricted` and default-deny,
+# and nothing admitted Promtail's push to :3100 -- so Promtail ran healthy,
+# discovered every pod, and shipped nothing. Loki stayed empty while showing no
+# error, which is the same silent-failure shape as the DNS and data-VIP gaps.
+#
+# Two peers for the same pre-DNAT reason documented in 30-allow-data.yaml: a
+# plain namespaceSelector admits the pod IP path and not the Service VIP, and
+# Promtail pushes to the Service name.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-ingress-loki-from-promtail
+  namespace: aegis-platform
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: loki
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: aegis-logs
+        - ipBlock:
+            cidr: 10.43.0.0/16
+      ports:
+        - protocol: TCP
+          port: 3100
+---
+# Egress from the shipper namespace to Loki. Promtail's own default-deny does
+# not exist yet, but adding the egress rule here keeps the pair together, so a
+# future default-deny in aegis-logs does not silently break shipping.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-loki
+  namespace: aegis-logs
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: promtail
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: aegis-platform
+        - ipBlock:
+            cidr: 10.43.0.0/16
+      ports:
+        - protocol: TCP
+          port: 3100
+    # DNS, so the Service name resolves at all.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+        - ipBlock:
+            cidr: 10.43.0.10/32
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53

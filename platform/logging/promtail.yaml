@@ -1,0 +1,183 @@
+# Log shipping into Loki.
+#
+# Without a collector, Loki is a working store that is always empty: container
+# logs go to stdout on the node and nothing reads them. That is why a full trace
+# was findable in Tempo while the same trace id appeared in zero Loki streams --
+# the logs existed and were never shipped.
+#
+# Promtail is the Loki-native shipper (Apache-2.0). It runs as a DaemonSet so it
+# reads every node's pod logs, and it labels each line with namespace, pod and
+# container so `{namespace="aegis-dev"}` selects the right streams.
+#
+# ## Why this lives in its own namespace
+#
+# Reading pod logs requires a `hostPath` mount of /var/log and running as root.
+# `aegis-platform` enforces PSS `restricted`, which forbids both, and the correct
+# answer is NOT to weaken that namespace: the other six workloads there are
+# ordinary and should stay restricted.
+#
+# So this DaemonSet gets its own namespace, `aegis-logs`, labelled
+# `pod-security.kubernetes.io/enforce: privileged`. The exception is therefore
+# scoped to exactly one workload in exactly one namespace, visible in
+# `kubectl get ns -l pod-security.kubernetes.io/enforce=privileged`, rather than
+# hidden inside a shared one. Every other namespace keeps `restricted`.
+#
+# It is still narrow within its own namespace: capabilities dropped to none,
+# read-only root filesystem, no privilege escalation, no host network, one
+# read-only hostPath, and its only egress is to Loki.
+#
+# A future non-root shipper (Grafana Alloy with a group-owned log path) removes
+# the need for this entirely. Recorded in REMAINING_WORK.md rather than left to
+# someone's memory.
+#
+# Two deliberate config choices:
+#   - JSON is NOT parsed here. The services already emit one JSON object per
+#     line, and asking Promtail to extract fields would create a second schema
+#     that can drift from the service's own. Loki parses JSON at query time,
+#     keeping the source of truth in the service.
+#   - Promtail's own logs are dropped: a shipper that logs about itself fills
+#     Loki with its own heartbeat.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: aegis-logs
+  labels:
+    project: aegis
+    owner: platform
+    pod-security.kubernetes.io/enforce: privileged
+    pod-security.kubernetes.io/audit: privileged
+    pod-security.kubernetes.io/warn: privileged
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: promtail
+  namespace: aegis-logs
+  labels:
+    app.kubernetes.io/name: promtail
+    project: aegis
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: promtail
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: promtail
+    spec:
+      serviceAccountName: promtail
+      automountServiceAccountToken: true
+      securityContext:
+        runAsUser: 0
+        runAsNonRoot: false
+      tolerations:
+        - effect: NoSchedule
+          operator: Exists
+      containers:
+        - name: promtail
+          image: grafana/promtail:3.5.1
+          args:
+            - -config.file=/etc/promtail/promtail.yaml
+          env:
+            - name: HOSTNAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          ports:
+            - name: http
+              containerPort: 9080
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/promtail
+            - name: varlog
+              mountPath: /var/log
+              readOnly: true
+            - name: run
+              mountPath: /run/promtail
+      volumes:
+        - name: config
+          configMap:
+            name: promtail-config
+        - name: varlog
+          hostPath:
+            path: /var/log
+        - name: run
+          emptyDir: {}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: promtail-config
+  namespace: aegis-logs
+data:
+  promtail.yaml: |
+    server:
+      http_listen_port: 9080
+      grpc_listen_port: 0
+      log_level: info
+
+    positions:
+      filename: /run/promtail/positions.yaml
+
+    clients:
+      - url: http://loki.aegis-platform.svc.cluster.local:3100/loki/api/v1/push
+
+    scrape_configs:
+      - job_name: kubernetes-pods
+        kubernetes_sd_configs:
+          - role: pod
+        pipeline_stages:
+          - cri: {}
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_node_name]
+            target_label: __host__
+          - source_labels: [__meta_kubernetes_namespace]
+            target_label: namespace
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
+          - source_labels: [__meta_kubernetes_container_name]
+            target_label: container
+          - source_labels: [__meta_kubernetes_pod_name]
+            regex: promtail.*
+            action: drop
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: promtail
+  namespace: aegis-logs
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: promtail
+rules:
+  - apiGroups: [""]
+    resources: [pods, namespaces]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: promtail
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: promtail
+subjects:
+  - kind: ServiceAccount
+    name: promtail
+    namespace: aegis-logs

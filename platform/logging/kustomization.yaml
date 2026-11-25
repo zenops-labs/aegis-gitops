@@ -1,0 +1,15 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Log shipping, deliberately OUTSIDE platform/observability.
+#
+# That kustomization applies `namespace: aegis-platform` to everything under it,
+# and Promtail must live in `aegis-logs` so its hostPath and root requirement are
+# scoped to one namespace instead of weakening the namespace the rest of the
+# observability stack runs in. Keeping it here means the parent transform cannot
+# silently move it back.
+#
+# No `namespace:` here: the objects in promtail.yaml name their namespace
+# explicitly and belong to two of them.
+resources:
+  - promtail.yaml
