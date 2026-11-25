@@ -37,3 +37,17 @@ Every hit is a value that must be replaced or explicitly accepted.
 - Not done: `kubectl apply --dry-run=client -k` — needs an API server for
   discovery; recorded as not run, not as passed.
 - Not done: any apply, any reconcile, any cluster. No cluster exists for this.
+
+## AEGIS-063 — observability stack (added 2026-11-25)
+
+The stack is deployed and available. These are the gaps that remain, stated so
+nobody reads "seven workloads Running" as "observability finished".
+
+| Item | State | Why it is not done |
+| --- | --- | --- |
+| End-to-end trace correlation | Not demonstrated | `aegis-api` and `aegis-shipment` do not emit OTLP yet. The collector, Tempo, Loki and the Grafana correlation links are configured; there is no producer. This is the ADR-0010 acceptance test and it is the next task |
+| `base/network/20-allow-telemetry.yaml` reaches the collector VIP | Broken across repositories | The rule matches the collector's pod label, but the client dials the Service (10.43.x.80) and policy is evaluated pre-DNAT. It needs an `ipBlock` twin for the Service range. That file belongs to `base/`, not to this task, so it is recorded rather than silently patched |
+| Node exporter scrapes | 2 targets down | `172.22.0.3:9234` and `:9963` are host endpoints the node exposes. Nothing in the stack consumes them and no alert depends on them; adding node-level metrics is a separate task |
+| Alerts besides `TelemetryIngressDown` | Loaded, not induced | Each was proven to load and evaluate; only one was made to fire. Proving the rest is an experiment, not a manifest change |
+| kube-state-metrics can list secrets | Accepted, recorded | v2.17 requires it and will not become ready without it. The fix is `--resources=` excluding secrets, which changes what metrics exist and needs its own review |
+| Metrics lost on pod restart | Accepted | `emptyDir`, not a PVC, because retention is 6h and a PVC would outlive the lab. Stated in the stack README |
