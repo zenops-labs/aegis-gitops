@@ -247,10 +247,19 @@ spec:
             periodSeconds: 10
             timeoutSeconds: 2
             failureThreshold: 3
+          # `/livez` and `/readyz` are on DIFFERENT ports. Measured on this
+          # image:
+          #   8080 (http)/livez  -> 200    8080 (http)/readyz -> 404
+          #   8081 (telemetry)/livez -> 404   8081/readyz -> 200
+          #
+          # Pointing liveness at `telemetry` therefore 404s on every check and
+          # restarts a healthy container. The symptom was a crash loop whose log
+          # ended in an API-connection error, which reads like a network fault
+          # and is not: the restart killed the process mid-reconnect each time.
           livenessProbe:
             httpGet:
               path: /livez
-              port: telemetry
+              port: http
             periodSeconds: 30
             timeoutSeconds: 3
             failureThreshold: 3
