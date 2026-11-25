@@ -3,17 +3,22 @@
 # `default-deny-all` blocks it, and without this rule kube-state-metrics
 # crash-loops with:
 #
-#   failed to communicate with apiserver:
-#     Get "https://10.43.0.1:443/version": dial tcp: i/o timeout
+#   Get "https://10.43.0.1:443/version": dial tcp: connect: connection refused
 #
-# The policy is correct; the allow-list was incomplete. The symptom is worth
-# recording because it looks like a broken monitoring stack rather than a
-# policy gap, and it is the third instance of the same class of error in this
-# repository: a correct default-deny plus a missing dependency allow.
+# The peer is an ipBlock, NOT a namespaceSelector, and that distinction is the
+# whole point of this file. The `kubernetes` Service lives in the `default`
+# namespace, but its endpoint is the NODE IP (172.23.0.3), because the control
+# plane runs on the node and not in a pod. A namespaceSelector selects pods; it
+# can never match a node address, so the rule that looked correct admitted
+# nothing and the failure was `connection refused` rather than a timeout --
+# which reads like the API server is down rather than like a policy denial.
 #
-# The peer is the `kubernetes` Service in the default namespace. An ipBlock on
-# the service CIDR would also work, but naming the Service keeps the intent
-# readable and survives a ClusterIP change.
+# CIDRs cover the k3d node network and the cluster service range, so the rule
+# survives a node restart that changes the last octet. Narrower is not possible
+# here without pinning a node IP that k3d reassigns.
+#
+# This is the fourth instance of one failure class in this repository: a correct
+# default-deny plus an allow that names the wrong kind of peer.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -24,9 +29,12 @@ spec:
     - Egress
   egress:
     - to:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: default
+        # The node network. The API server endpoint is a node IP.
+        - ipBlock:
+            cidr: 172.23.0.0/16
+        # The Service VIP, for clients that dial kubernetes.default.svc.
+        - ipBlock:
+            cidr: 10.43.0.1/32
       ports:
         - protocol: TCP
           port: 443
