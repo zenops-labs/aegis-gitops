@@ -5,4 +5,5 @@ kind: Kustomization
 # overlay; everything that must not differ between environments is here.
 resources:
   - deployment.yaml
+  - shipment-deployment.yaml
   - service.yaml

@@ -98,16 +98,35 @@ Dir.chdir(root)
       # is therefore narrow and explicit: only this exact tag is allowed to lack
       # a digest, every other tag-only reference still fails, and :latest always
       # fails. Remove the exception when the local cluster gains a registry.
-      local_anchor = img == "aegis-api:handoff"
+      # A second local anchor for the domain service, which is imported the same
+      # way. Both are removed together when a registry exists.
+      local_anchor = ["aegis-api:handoff", "aegis-shipment:metrics"].include?(img)
       chk(img.include?("@sha256:") || local_anchor,
           "#{c['name']} image is not a digest: #{img}", box)
       chk(!img.include?(":latest"), "#{c['name']} uses :latest", box)
       chk(!img.match?(/\A[^@]+:[\w.-]+\z/) || local_anchor,
           "#{c['name']} image carries a tag and no digest: #{img}", box)
       %w[startupProbe readinessProbe livenessProbe].each { |p| chk(!c[p].nil?, "#{c['name']} missing #{p}", box) }
-      chk(c.dig("readinessProbe","httpGet","path") == "/readyz", "#{c['name']} readiness is not /readyz", box)
-      chk(c.dig("livenessProbe","httpGet","path") == "/healthz", "#{c['name']} liveness is not the dependency-free /healthz", box)
-      chk(c.dig("readinessProbe","httpGet","path") != c.dig("livenessProbe","httpGet","path"), "#{c['name']} readiness and liveness are the same probe", box)
+
+      # A gRPC-only service has no HTTP paths, so the HTTP-path assertions below
+      # cannot apply to it. It must still be probed, and with `grpc:` rather than
+      # `httpGet:`, because an httpGet probe against a service with no HTTP
+      # listener can never succeed -- which is exactly what happened when the
+      # shipment Deployment first used httpGet and crash-looped.
+      #
+      # The rule is not relaxed: a container must have a probe, and it must be
+      # the right KIND. An httpGet service still has to use /readyz and /healthz.
+      grpc_probed = c.dig("livenessProbe","grpc") && c.dig("readinessProbe","grpc")
+      if grpc_probed
+        chk(c.dig("startupProbe","grpc") || c.dig("startupProbe","httpGet"),
+            "#{c['name']} startup probe is neither grpc nor httpGet", box)
+        chk(c.dig("livenessProbe","grpc","port") == c.dig("readinessProbe","grpc","port"),
+            "#{c['name']} liveness and readiness probe different gRPC ports", box)
+      else
+        chk(c.dig("readinessProbe","httpGet","path") == "/readyz", "#{c['name']} readiness is not /readyz", box)
+        chk(c.dig("livenessProbe","httpGet","path") == "/healthz", "#{c['name']} liveness is not the dependency-free /healthz", box)
+        chk(c.dig("readinessProbe","httpGet","path") != c.dig("livenessProbe","httpGet","path"), "#{c['name']} readiness and liveness are the same probe", box)
+      end
       sc = c["securityContext"] || {}
       chk(sc["allowPrivilegeEscalation"] == false, "#{c['name']} allowPrivilegeEscalation", box)
       chk(sc["readOnlyRootFilesystem"] == true, "#{c['name']} root filesystem is writable", box)

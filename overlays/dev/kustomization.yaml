@@ -49,6 +49,18 @@ patches:
   # LISTEN_ADDR when base/ was reordered -- the container then failed with
   # `invalid socket address syntax`, a symptom that names nothing about the
   # overlay. Matching by name cannot drift when base/ changes.
+  # The domain service. One writer for replicas: base/ omits the field entirely
+  # and this overlay sets it, so an HPA can later own it without contention.
+  - target:
+      kind: Deployment
+      name: aegis-shipment
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: aegis-shipment
+      spec:
+        replicas: 1
   - target:
       kind: Deployment
       name: aegis-api
@@ -75,3 +87,6 @@ images:
   - name: aegis-api:REPLACED-BY-OVERLAY
     newName: aegis-api
     newTag: handoff
+  - name: aegis-shipment:REPLACED-BY-OVERLAY
+    newName: aegis-shipment
+    newTag: metrics
