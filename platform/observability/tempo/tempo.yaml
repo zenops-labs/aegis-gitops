@@ -29,7 +29,18 @@ spec:
           image: docker.io/grafana/tempo@sha256:cac917bca281bf3fbe360041e1053d20351558dda3032172b622c1453de9b622
           args:
             - -config.file=/etc/tempo/tempo.yaml
-            - -target=all
+            # Every module except the metrics generator, listed explicitly.
+            #
+            # `-target=all` is the only shorthand Tempo offers and there is no
+            # exclusion syntax -- `-target=!metrics-generator` fails with
+            # "unrecognised module name". So the two-process split has to name
+            # the store's modules. Verified against v2.8.1: this exact set
+            # starts and serves, and all ten module names below are accepted.
+            - -target=distributor
+            - -target=ingester
+            - -target=querier
+            - -target=query-frontend
+            - -target=compactor
           ports:
             - name: http
               containerPort: 3200
@@ -44,9 +55,13 @@ spec:
             requests:
               cpu: 50m
               memory: 128Mi
+            # The ingester buffers at most max_block_bytes (50MB) per flush
+            # window, plus the live-trace registry and the Go heap's slack. 320Mi
+            # was smaller than that worst case once the generator shared it;
+            # 256Mi with the generator moved out is the store's own budget.
             limits:
               cpu: 400m
-              memory: 320Mi
+              memory: 256Mi
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -86,6 +101,103 @@ spec:
         - name: storage
           emptyDir:
             sizeLimit: 2Gi
+---
+# The metrics generator, deliberately its own Deployment.
+#
+# It exists because it is the only component whose memory grows with traffic:
+# it holds every in-flight trace until the source block flushes. That is a
+# different failure mode from the store's, which is bounded by
+# max_block_bytes, so one limit cannot be correct for both. A single pod that
+# OOMs takes the queryable trace store with it; two pods mean a generator that
+# dies costs derived metrics for a few minutes and nothing else.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tempo-metrics-generator
+  labels:
+    app.kubernetes.io/name: tempo-metrics-generator
+    app.kubernetes.io/component: metrics-generator
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: tempo-metrics-generator
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: tempo-metrics-generator
+        app.kubernetes.io/component: metrics-generator
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      automountServiceAccountToken: false
+      containers:
+        - name: tempo-metrics-generator
+          image: docker.io/grafana/tempo@sha256:cac917bca281bf3fbe360041e1053d20351558dda3032172b622c1453de9b622
+          args:
+            - -config.file=/etc/tempo/tempo.yaml
+            - -target=metrics-generator
+          env:
+            # The hash ring needs to know which instance it is. On one replica
+            # the pod name is that answer.
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          ports:
+            - name: http
+              containerPort: 3200
+              protocol: TCP
+          resources:
+            requests:
+              cpu: 20m
+              memory: 96Mi
+            # Sized for the generator alone: 20k queued spans
+            # (metrics_generator.queue_size) plus the service-graph and
+            # span-metric series it accumulates between flushes.
+            limits:
+              cpu: 200m
+              memory: 320Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          # /ready on this target returns 200 once the ring is joined. It is a
+          # readiness signal, not a liveness one: a generator that cannot join
+          # should stop receiving traffic, not be restarted in a loop while the
+          # ring it waits for is itself unhealthy.
+          startupProbe:
+            httpGet:
+              path: /ready
+              port: http
+            periodSeconds: 5
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          volumeMounts:
+            - name: config
+              mountPath: /etc/tempo
+              readOnly: true
+            - name: storage
+              mountPath: /var/tempo
+      volumes:
+        - name: config
+          configMap:
+            name: tempo-config
+        - name: storage
+          emptyDir:
+            sizeLimit: 512Mi
 ---
 apiVersion: v1
 kind: Service

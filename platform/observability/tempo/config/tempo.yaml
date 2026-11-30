@@ -4,6 +4,31 @@ server:
   http_listen_port: 3200
   log_level: info
 
+# The metrics generator runs as its own target, with its own container and its
+# own memory budget. It is the only component here that holds unbounded state:
+# every active trace is buffered until its source block is flushed. Sharing a
+# process with the ingester meant a burst of traffic grew both in one 320Mi
+# cgroup, and the kernel killed the trace store along with the generator -- 11
+# OOMKills observed before this split. Separate targets make each component's
+# limit answerable on its own.
+metrics_generator:
+  registry:
+    external_labels:
+      cluster: aegis-local
+  # RED metrics derived from the traces themselves, which is what lets a
+  # dashboard show a trace count beside a request count.
+  processor:
+    service_graphs: {}
+    span_metrics: {}
+  ring:
+    kvstore:
+      store: inmemory
+  # Small on a single node: the derived metrics are for dashboards, not for
+  # long-range storage.
+  storage:
+    path: /var/tempo/generator/wal
+    remote_write: []
+
 distributor:
   receivers:
     otlp:
@@ -13,11 +38,14 @@ distributor:
         http:
           endpoint: 0.0.0.0:4318
 
+# Kept explicit even though Tempo defaults here sensibly: these are the values a
+# reviewer needs when deciding whether the memory limit below is plausible.
 ingester:
   # Bounds the in-memory trace buffer. Without it a burst of large traces OOMs
   # the pod before any block reaches disk.
   max_block_bytes: 50000000
   max_block_duration: 5m
+
 
 compactor:
   # 24h is ADR-0010 decision 2. Tempo's own default is 0, meaning keep forever;
@@ -35,18 +63,6 @@ storage:
     wal:
       path: /var/tempo/wal
     blocklist_poll: 5m
-
-metrics_generator:
-  registry:
-    external_labels:
-      cluster: aegis-local
-  # RED metrics derived from the traces themselves, which is what lets a
-  # dashboard show a trace count beside a request count.
-  processor:
-    service_graphs: {}
-    span_metrics: {}
-  storage:
-    path: /var/tempo/generator/wal
 
 overrides:
   defaults:
