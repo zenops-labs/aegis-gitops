@@ -86,7 +86,7 @@ spec:
 
   generators:
     - git:
-        repoURL: http://git-daemon.argocd.svc:9418/served.git
+        repoURL: https://github.com/zenops-labs/aegis-gitops.git
         revision: HEAD
         directories:
           # Measured: a list of `overlays/*` marked exclude plus a re-add of
@@ -129,7 +129,7 @@ spec:
     spec:
       project: aegis
       source:
-        repoURL: http://git-daemon.argocd.svc:9418/served.git
+        repoURL: https://github.com/zenops-labs/aegis-gitops.git
         targetRevision: HEAD
         path: '{{ .path.path }}'
         kustomize: {}
@@ -203,7 +203,7 @@ spec:
 
   generators:
     - git:
-        repoURL: http://git-daemon.argocd.svc:9418/served.git
+        repoURL: https://github.com/zenops-labs/aegis-gitops.git
         revision: HEAD
         directories:
           - path: overlays/prod-sim
@@ -226,7 +226,7 @@ spec:
     spec:
       project: aegis
       source:
-        repoURL: http://git-daemon.argocd.svc:9418/served.git
+        repoURL: https://github.com/zenops-labs/aegis-gitops.git
         targetRevision: HEAD
         path: '{{ .path.path }}'
         kustomize: {}
