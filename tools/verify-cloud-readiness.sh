@@ -25,6 +25,13 @@ set -uo pipefail
 ROOT="${ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
 OVERLAY_ROOT="${OVERLAY_ROOT:-${ROOT}/overlays}"
 
+# platform/ is rendered separately from the overlays, because it is not
+# per-environment. Its workload rules are the same rules; its exposure rules are
+# not. In particular it DOES carry an ipBlock-checkable policy, and it DOES sit
+# on a single replica with no PDB for a defensible reason (one database, one
+# emptyDir), so the checks below are applied per-directory rather than blanket.
+PLATFORM_DIR="${PLATFORM_DIR:-${ROOT}/platform/data}"
+
 fails=0
 warns=0
 fail() { printf '  FAIL: %s\n' "$*" >&2; fails=$((fails+1)); }
@@ -114,11 +121,70 @@ main() {
   done
 
   echo
+  check_platform
+
+  echo
   if [ "${fails}" -gt 0 ]; then
     echo "  RESULT: FAIL (${fails} error(s), ${warns} warning(s))" >&2
     exit 1
   fi
   echo "  RESULT: PASS (0 errors, ${warns} warning(s))"
+}
+
+# The shared data namespace. The rules that differ from the overlays:
+#
+#   - single replica is correct here and has no PDB, because a second postgres
+#     over one emptyDir would be a second database. A PDB would be a lie about
+#     availability that nothing can provide.
+#   - the image must be digest-pinned, not merely "accepted locally".
+#   - the liveness probe must not touch the database, on the one workload in
+#     this tree where the dependency and the process are the same thing.
+check_platform() {
+  local rendered
+  rendered="$(kubectl kustomize "${PLATFORM_DIR}" 2>/dev/null)" || {
+    fail "platform/data: does not render"
+    return
+  }
+
+  local tagless
+  tagless="$(printf '%s\n' "${rendered}" | grep -oE '^\s+image: .*' | awk '{print $2}' \
+    | grep -v '@sha256:' | tr '\n' ' ')"
+  if [ -n "$(printf '%s' "${tagless}" | tr -d ' ')" ]; then
+    fail "platform/data: image(s) not digest-pinned: ${tagless}"
+  else
+    ok "platform/data: images are digest-pinned"
+  fi
+
+  # A liveness probe that runs pg_isready measures the database, not the
+  # process. During recovery it fails, the pod is restarted, and with emptyDir
+  # the restart discards what was being recovered.
+  #
+  # Matching on the probe's own lines rather than the whole document: the rest of
+  # this manifest is full of the words exec and httpGet in comments, and an
+  # earlier version of this check matched those and failed a correct file.
+  local live
+  live="$(printf '%s\n' "${rendered}" | awk '/^ *livenessProbe:/{f=1; next} f&&/^ *[a-zA-Z]+:/&&!/^ *(exec|httpGet|tcpSocket|grpc|initialDelaySeconds|periodSeconds|timeoutSeconds|failureThreshold|successThreshold|terminationGracePeriodSeconds):/{f=0} f')"
+  if printf '%s\n' "${live}" | grep -qE '^ *(exec|httpGet):'; then
+    fail "platform/data: a liveness probe depends on the database answering (use tcpSocket)"
+  elif ! printf '%s\n' "${live}" | grep -qE '^ *tcpSocket:'; then
+    fail "platform/data: no liveness tcpSocket found"
+  else
+    ok "platform/data: liveness is a process check, not a query"
+  fi
+
+  # The Secret is created out of band. A committed Secret object is a value in
+  # Git however it is encoded.
+  if printf '%s' "${rendered}" | grep -q '^kind: Secret'; then
+    fail "platform/data: a Secret object is committed; create aegis-pg out of band"
+  else
+    ok "platform/data: no Secret object in Git"
+  fi
+
+  # One writer per field: the database is single-replica by design and must not
+  # silently gain an HPA later.
+  if printf '%s' "${rendered}" | grep -q '^kind: HorizontalPodAutoscaler'; then
+    warn "platform/data: has an HPA; verify one writer owns replicas"
+  fi
 }
 
 main "$@"

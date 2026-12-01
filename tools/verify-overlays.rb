@@ -137,8 +137,41 @@ Dir.chdir(root)
 
   # exposure and billable objects
   (kinds["Service"] || []).each { |s| chk(s.dig("spec","type") == "ClusterIP", "service type #{s.dig('spec','type')}", box) }
-  caveat = %w[Ingress PersistentVolumeClaim HorizontalPodAutoscaler]
+  caveat = %w[PersistentVolumeClaim HorizontalPodAutoscaler]
   caveat.each { |k| chk(kinds[k].nil?, "#{k} present (out of scope or one-writer violation)", box) }
+
+  # ADR-0006 is Accepted (2026-12-01), so an Ingress is now EXPECTED rather
+  # than forbidden. The previous assertion - that no Ingress may exist - encoded
+  # the pre-decision state and would now fail a correct tree. It is replaced,
+  # not deleted: the risk it guarded against (a billable load balancer arriving
+  # by accident, or two exposure mechanisms at once) is still real, so the
+  # checks below constrain the Ingress instead of banning it.
+  ingressses = kinds["Ingress"] || []
+  chk(ingressses.size == 1, "expected exactly one Ingress, found #{ingressses.size}", box)
+  (kinds["Gateway"] || []).each { |_g| chk(false, "Gateway present alongside the ALB Ingress (one exposure implementation)", box) }
+  ingressses.each do |iv|
+    ann = iv.dig("metadata", "annotations") || {}
+    chk(iv.dig("spec", "ingressClassName") == "alb", "Ingress class is not alb", box)
+    chk(ann["alb.ingress.kubernetes.io/scheme"] == "internet-facing",
+        "Ingress scheme is #{ann['alb.ingress.kubernetes.io/scheme'].inspect}", box)
+    chk(ann["alb.ingress.kubernetes.io/target-type"] == "ip",
+        "Ingress target-type is not ip: instance targets bypass the default-deny policy", box)
+    # A health check that measures readiness drains every target during a
+    # database outage, turning a degradation into an outage.
+    chk(ann["alb.ingress.kubernetes.io/healthcheck-path"] == "/healthz",
+        "Ingress healthcheck-path is not /healthz", box)
+    unless ann["alb.ingress.kubernetes.io/listen-ports"].to_s.include?("HTTPS")
+      chk(!ann["alb.ingress.kubernetes.io/certificate-arn"].to_s.include?("CERT"),
+          "Ingress has a placeholder certificate ARN", box)
+    end
+    # A hostless or wildcard rule on an internet-facing ALB answers whatever
+    # DNS name finds it. Every rule must name a concrete host.
+    (iv.dig("spec", "rules") || []).each do |r|
+      h = r["host"]
+      chk(!h.to_s.empty?, "Ingress rule has no host: an internet-facing ALB would answer any name", box)
+      chk(!h.to_s.include?("*"), "Ingress rule uses a wildcard host #{h.inspect}", box)
+    end
+  end
 end
 
 # one writer for replicas: base must not contain the field
@@ -147,5 +180,121 @@ base_objs = YAML.load_stream(base_raw).compact
 base_objs.select { |o| o["kind"] == "Deployment" }.each do |d|
   chk(d.dig("spec","replicas").nil?, "base/ sets spec.replicas; the overlay must be the only writer", box)
 end
+# Platform directories, which the overlays above do not render.
+#
+# `platform/data` is a namespace of its own and the overlays never see it, so
+# none of the assertions above cover it. `platform/ingress` is a Helm chart and
+# follows different rules. Each is checked separately, and only for what applies
+# to it.
+data_raw = IO.popen(["kubectl","kustomize","platform/data"], err: [:child, :out], &:read)
+abort "render failed for platform/data" unless $?.success?
+data_objs = YAML.load_stream(data_raw).compact
+data_kinds = data_objs.group_by { |o| o["kind"] }
+puts "-- platform/data (#{data_objs.size} objects): #{data_kinds.map { |k,v| "#{k}x#{v.size}" }.join(" ")}"
+
+(data_kinds["Namespace"] || []).each do |o|
+  chk(o.dig("metadata","name") == "aegis-data", "data namespace is #{o.dig('metadata','name')}", box)
+  chk(o.dig("metadata","labels","pod-security.kubernetes.io/enforce") == "restricted", "data PSS enforce", box)
+end
+# Every namespaced object must name its namespace. A sub-kustomization that
+# relies on a parent for `namespace:` applies cleanly and lands in `default`.
+cluster_scoped = %w[Namespace ClusterRole ClusterRoleBinding CustomResourceDefinition]
+data_objs.reject { |o| cluster_scoped.include?(o["kind"]) }.each do |o|
+  chk(o.dig("metadata","namespace") == "aegis-data",
+      "#{o['kind']}/#{o['metadata']['name']} namespace=#{o.dig('metadata','namespace')}", box)
+end
+
+(data_kinds["Deployment"] || []).each do |d|
+  t = d.dig("spec","template","spec")
+  chk(t.dig("securityContext","runAsNonRoot") == true, "data: pod not runAsNonRoot", box)
+  chk(t.dig("securityContext","seccompProfile","type") == "RuntimeDefault", "data: seccomp", box)
+  chk(t["automountServiceAccountToken"] == false, "data: pod automounts a token", box)
+  # Liveness on the database must be a socket check, not a query. A query-based
+  # liveness probe restarts Postgres during recovery and, with emptyDir, that
+  # restart is a guaranteed loss of the data it was recovering.
+  (t["containers"] || []).each do |c|
+    live = c["livenessProbe"] || {}
+    chk(!live.key?("exec") && !live.key?("httpGet"),
+        "data: #{c['name']} liveness depends on the database answering", box)
+    chk(live.key?("tcpSocket"), "data: #{c['name']} liveness is not a TCP check", box)
+    chk((c["readinessProbe"] || {}).key?("exec"), "data: #{c['name']} readiness does not check the database", box)
+    chk((c["resources"] || {})["requests"].is_a?(Hash) && (c["resources"] || {})["limits"].is_a?(Hash),
+        "data: #{c['name']} missing requests or limits", box)
+    sc = c["securityContext"] || {}
+    chk(sc["allowPrivilegeEscalation"] == false, "data: allowPrivilegeEscalation", box)
+    chk(sc["readOnlyRootFilesystem"] == true, "data: root filesystem is writable", box)
+    chk(sc.dig("capabilities","drop") == ["ALL"], "data: does not drop ALL capabilities", box)
+    chk(!c["image"].to_s.include?(":latest"), "data: image uses :latest", box)
+  end
+  # An emptyDir without sizeLimit is an unbounded volume on the node's disk.
+  (t["volumes"] || []).each do |v|
+    next unless v.key?("emptyDir")
+    chk(v.dig("emptyDir","sizeLimit") != nil, "data: volume/#{v['name']} emptyDir has no sizeLimit", box)
+  end
+end
+
+# The credential is a Secret reference and never a value.
+postgres = data_objs.find { |o| o["kind"] == "Deployment" }
+if postgres
+  refs = (postgres.dig("spec","template","spec","containers") || []).flat_map { |c| c["envFrom"] || [] }
+  chk(refs.any? { |r| r.dig("secretRef","name") == "aegis-pg" }, "data: aegis-pg Secret not referenced", box)
+  chk(!postgres.to_s.include?("POSTGRES_PASSWORD="), "data: a password value is in the manifest", box)
+end
+chk(data_kinds["Secret"].nil?, "data: a Secret object is committed", box)
+
+# The inbound policy must include an address peer, not only a namespaceSelector.
+# A namespaceSelector alone admits nothing that resolved the Service name.
+data_nps = data_kinds["NetworkPolicy"] || []
+ingress = data_nps.find { |p| p.dig("spec","policyTypes")&.include?("Ingress") && p["spec"]["ingress"] }
+chk(!ingress.nil?, "data: no ingress allow rule for postgres", box)
+if ingress
+  from = ingress.dig("spec","ingress",0,"from") || []
+  # Both ranges, not merely "an ipBlock exists": 10.42 only covers a direct
+  # pod-IP connection, and the case this rule exists for is the Service VIP.
+  blocks = from.select { |f| f.key?("ipBlock") }.map { |f| f.dig("ipBlock","cidr") }.sort
+  chk(blocks == ["10.42.0.0/16", "10.43.0.0/16"],
+      "data: postgres ingress ipBlock peers are #{blocks.inspect}; the pre-DNAT case needs the service range too", box)
+  chk(from.any? { |f| f.key?("namespaceSelector") }, "data: postgres ingress has no namespaceSelector peer", box)
+  ports = (ingress.dig("spec","ingress",0,"ports") || []).map { |p| p["port"] }
+  chk(ports == [5432], "data: postgres ingress ports are #{ports.inspect}", box)
+end
+data_nps.each do |p|
+  next unless p["metadata"]["namespace"]
+  chk(p["metadata"]["namespace"] == "aegis-data",
+      "data: NetworkPolicy/#{p['metadata']['name']} is in #{p['metadata']['namespace']}", box)
+end
+chk(data_nps.any? { |p| p["metadata"]["name"] == "default-deny-all" }, "data: no default-deny", box)
+
+# The ingress chart. `--enable-helm` is required: helm inflators are off by
+# default and a render without it fails, which would otherwise read as a broken
+# kustomization rather than a missing flag.
+ing_raw = IO.popen(["kubectl","kustomize","platform/ingress","--enable-helm"], err: [:child, :out], &:read)
+abort "render failed for platform/ingress: #{ing_raw}" unless $?.success?
+ing_objs = YAML.load_stream(ing_raw).compact
+ing_kinds = ing_objs.group_by { |o| o["kind"] }
+puts "-- platform/ingress (#{ing_objs.size} objects): #{ing_kinds.map { |k,v| "#{k}x#{v.size}" }.join(" ")}"
+
+chk(ing_kinds["Ingress"].nil?, "platform/ingress renders an Ingress; the per-environment ones live in overlays/", box)
+(ing_kinds["Service"] || []).each { |s| chk((s.dig("spec","type") || "ClusterIP") == "ClusterIP", "ingress: Service is not ClusterIP", box) }
+
+sa = (ing_kinds["ServiceAccount"] || []).first
+chk(sa && sa.dig("metadata","name") == "aws-load-balancer-controller", "ingress: ServiceAccount is not named aws-load-balancer-controller", box)
+chk(sa && sa.dig("metadata","namespace") == "kube-system", "ingress: ServiceAccount is not in kube-system", box)
+chk(sa && !(sa["metadata"]["annotations"] || {}).keys.any? { |a| a.include?("role-arn") },
+      "ingress: a role-arn annotation is present; Pod Identity needs none", box)
+  # Pod Identity still needs a mounted token: it is the audience the credential
+  # endpoint checks. "Room" to switch automount off would break the controller.
+  chk(sa && sa["automountServiceAccountToken"] == true,
+      "ingress: the token is not mounted, and Pod Identity injects credentials through it", box)
+
+(ing_kinds["Deployment"] || []).each do |d|
+  chk(d.dig("spec","template","spec","serviceAccountName") == "aws-load-balancer-controller",
+      "ingress: Deployment uses #{d.dig('spec','template','spec','serviceAccountName')}", box)
+  chk(d.dig("spec","replicas").to_i > 1, "ingress: controller runs one replica", box)
+  (d.dig("spec","template","spec","containers") || []).each do |c|
+    chk(c["image"].to_s.include?("@sha256:"), "ingress: controller image is not digest-pinned: #{c['image']}", box)
+  end
+end
+
 puts(box[0] == 1 ? "RESULT: FAIL" : "RESULT: PASS")
 exit(box[0] == 1 ? 1 : 0)

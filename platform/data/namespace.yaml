@@ -1,0 +1,19 @@
+# The shared data namespace. ADR-0008 decision 1 names it and
+# base/network/30-allow-data.yaml already selects it by its metadata.name label.
+#
+# Pod Security Standards `restricted` is enforced, exactly as in the environment
+# namespaces and aegis-platform. Postgres used to run here under `baseline`
+# because it was applied ad hoc; nothing in it needs more than `restricted`, so
+# the weaker label was buying nothing. If a future component genuinely cannot
+# satisfy `restricted`, the answer is an owned exception with an expiry date,
+# not a weaker label on the namespace.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: aegis-data
+  labels:
+    project: aegis
+    owner: platform
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted

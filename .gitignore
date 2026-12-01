@@ -69,3 +69,8 @@ coverage/
 # Agent scratch
 .agent-tmp/
 coordination/reports/**/raw/
+
+# Helm charts downloaded by the kustomize inflator (--enable-helm).
+# Regenerated from the pinned chart version in kustomization.yaml, so the
+# archive is a build artefact rather than desired state.
+platform/ingress/charts/

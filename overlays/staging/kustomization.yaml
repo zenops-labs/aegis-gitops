@@ -20,6 +20,17 @@ resources:
 # YAML lets a repeated `patches:` key replace an earlier one with no error at
 # all, which is the two-writers-one-field bug this repository forbids.
 patches:
+  # The Ingress host. base/ carries a placeholder that resolves nowhere
+  # (.invalid is reserved by RFC 2606 and can never be registered), so a
+  # missing patch produces a load balancer that answers no hostname rather than
+  # one that accidentally answers the wrong one.
+  - target:
+      kind: Ingress
+      name: aegis-api
+    patch: |-
+      - op: replace
+        path: /spec/rules/0/host
+        value: aegis-staging.aegis.invalid
   # Quota: numbers from docs/architecture/LOCAL_STACK.md §4.
   - target:
       kind: ResourceQuota

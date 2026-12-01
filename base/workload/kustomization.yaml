@@ -6,4 +6,5 @@ kind: Kustomization
 resources:
   - deployment.yaml
   - shipment-deployment.yaml
+  - ingress.yaml
   - service.yaml

@@ -1,0 +1,68 @@
+# The single external entry point. ADR-0006 accepted AWS Load Balancer
+# Controller with Pod Identity on 2026-12-01.
+#
+# This is in `base/` because the SHAPE of exposure is the same in every
+# environment: one host, one backend, ALB in front. The hostname is the only
+# thing that differs and the overlay patches it. Putting a copy in each overlay
+# would be three copies of one decision, which is how they drift apart.
+#
+# Cost: applying this file creates a billable ALB within about two minutes.
+# Nothing in the local cluster creates one, because there is no AWS to
+# reconcile against - see platform/ingress/APPLICATION.md. It bills the first
+# time it is applied to a real cluster, and until then it costs nothing.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: aegis-api
+  labels:
+    app.kubernetes.io/name: aegis-api
+    app.kubernetes.io/component: api
+  annotations:
+    # internet-facing, not internal. The lab is reached from a laptop, and an
+    # internal ALB is not reachable from outside the VPC, so it would be a
+    # billable object that serves nobody.
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    # `ip` targets register pods directly, so traffic skips the kube-proxy hop
+    # and the network policy on the pod still applies. With `instance` targets
+    # the ALB reaches the node, the source address no longer identifies the
+    # client, and the address is inside the node CIDR - which the default-deny
+    # policy does not admit for port 8080.
+    alb.ingress.kubernetes.io/target-type: ip
+    # HTTP only, until a certificate exists. ADR-0006 records this: an HTTPS
+    # listener needs an ACM certificate and a DNS record, neither of which
+    # exists for a lab hostname. Setting this to HTTPS without them fails the
+    # controller's reconcile rather than silently downgrading.
+    alb.ingress.kubernetes.io/listen-ports: '[{"HTTP": 80}]'
+    # The health check is the API's own liveness path, not `/`. `/` returns
+    # 404 and an ALB would mark every target unhealthy. `healthz` is the one
+    # endpoint that answers without touching Postgres or NATS, which is what a
+    # target-group check must measure: if it measured readiness, a database
+    # outage would drain every target and turn a degradation into an outage.
+    alb.ingress.kubernetes.io/healthcheck-path: /healthz
+    alb.ingress.kubernetes.io/healthcheck-port: "8080"
+    alb.ingress.kubernetes.io/healthcheck-interval-seconds: "15"
+    alb.ingress.kubernetes.io/healthcheck-timeout-seconds: "5"
+    alb.ingress.kubernetes.io/healthy-threshold-count: "2"
+    alb.ingress.kubernetes.io/unhealthy-threshold-count: "3"
+    alb.ingress.kubernetes.io/success-codes: "200"
+    # Request tracing into X-Ray is left off: it needs the ADOT sidecar and
+    # OpenTelemetry already carries the trace. Two trace systems is one too
+    # many, and the cheaper one is already verified end to end.
+    alb.ingress.kubernetes.io/tags: project=aegis,owner=waruna,env=lab,expiry=lab-only
+spec:
+  ingressClassName: alb
+  rules:
+    # The host is patched per environment. Wildcards are not used: an ALB rule
+    # with no host matches every request that reaches it, which on an
+    # internet-facing load balancer means the first scanner to find the DNS name
+    # reaches the API.
+    - host: aegis-dev.invalid
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: aegis-api
+                port:
+                  name: http

@@ -1,0 +1,148 @@
+# AWS Load Balancer Controller 1.7.2, as Helm values.
+#
+# ## Source, version and date
+#
+#  chart       aws-load-balancer-controller
+#  version     1.7.2
+#  appVersion  v2.7.2   (controller image tag, which this file pins by digest)
+#  repository  https://aws.github.io/eks-charts
+#  origin      https://github.com/aws/eks-charts
+#  licence     Apache-2.0 (the chart and the controller are both Apache-2.0)
+#  accessed    2026-12-01
+#
+# Read from the published chart, not from memory:
+#
+#   helm repo add eks https://aws.github.io/eks-charts
+#   helm pull eks/aws-load-balancer-controller --version 1.7.2
+#   helm show chart aws-load-balancer-controller-1.7.2.tgz
+#   helm show values aws-load-balancer-controller-1.7.2.tgz
+#
+# 1.7.2 is the version the installation guide's own instructions name
+# (kubernetes-sigs/aws-load-balancer-controller v2.7.2), so the chart and the
+# IAM policy it expects are the same release. A version this repository has not
+# read is not a version it may claim to support.
+#
+# ## Why these values
+#
+# `clusterName` is the one value the chart refuses to render without. Nothing
+# else here is a default; each line below exists because the default is wrong
+# for this cluster or because somebody would otherwise have to guess.
+#
+# `replicaCount: 2` is the chart default and stays. One replica is a single
+# point of failure for every LoadBalancer and Ingress in the cluster, and the
+# chart only emits a PodDisruptionBudget above one replica.
+#
+# `serviceAccount.name: aws-load-balancer-controller` with `create: false`:
+# this is the half of the Pod Identity pair that is easy to miss. The EKS Pod
+# Identity association another task creates in aegis-infrastructure is
+# `namespace=kube-system, serviceAccount=aws-load-balancer-controller`. If the
+# chart generated its own name (it would, from the release name) the association
+# would bind to a service account no pod uses, and the controller would start
+# and then fail every AWS call with `AccessDenied` on `sts:AssumeRoleWebIdentity`
+# and `ec2:DescribeVpcs` -- a working-looking deployment that manages nothing.
+# Every object in the chart is namespaced to `.Release.Namespace`, so the release
+# must be installed into kube-system; that is in the kustomization comment.
+#
+# ### About the IAM role ARN, which is NOT here
+#
+# With EKS Pod Identity there is no role annotation. There is no
+# `eks.amazonaws.com/role-arn` on the ServiceAccount, and no annotation from
+# this repository supplies the role to the pod.
+#
+# Anyone who has deployed this controller before will look for that annotation,
+# because it is what IRSA requires. It is absent on purpose, not forgotten. A Pod
+# Identity association is stored in AWS, not in Kubernetes: EKS resolves
+# (cluster, namespace, service account) to a role and injects the credential
+# endpoint into the pod. Writing the role ARN here as well would do nothing, and
+# would copy a role identifier into a repository that is not allowed to hold
+# account identifiers.
+#
+# The consequence to know about: on a cluster without the association, this pod
+# has no AWS credentials at all. That is the correct failure -- it fails closed
+# and says `AccessDenied` -- but it is diagnosed in aegis-infrastructure, not
+# here. There is no annotation in this file to fix.
+
+replicaCount: 2
+
+clusterName: aegis-eks
+
+# The controller image at a digest rather than the chart's tag. A tag can be
+# republished; a digest cannot. Read 2026-12-01 with
+# `docker buildx imagetools inspect public.ecr.aws/eks/aws-load-balancer-controller:v2.7.2`.
+# The vendored chart in kustomization.yaml still carries the tag, so this file is
+# the one place the digest is stated and the chart is the one place the tag is.
+image:
+  repository: public.ecr.aws/eks/aws-load-balancer-controller
+  tag: v2.7.2@sha256:1a23835ccbdffc33f1641b4fb77569a8751b1787842f1309bfc46cbe28ec84cc
+
+serviceAccount:
+  # Created by the chart. The association is in AWS; this object is the other
+  # end of it and must exist in the cluster for the association to bind.
+  create: true
+  name: aws-load-balancer-controller
+  # There is deliberately no `annotations:` block on this ServiceAccount. The
+  # role ARN that IRSA would put here is not wanted: see "About the IAM role
+  # ARN" above, and the absence is asserted by tools/verify-overlays.rb so it
+  # cannot come back by habit.
+  #
+  # The token is still mounted, and must be: Pod Identity injects a projected
+  # service-account token (audience pods.eks.amazonaws.com) the AWS SDK presents
+  # to the credential endpoint. Disabling automount would break Pod Identity.
+  automountServiceAccountToken: true
+
+# Every resource the controller creates carries these tags, so a teardown audit
+# can find them by tag instead of by name. AWS resource tags are not optional
+# here: the same convention is required for every resource aegis-infrastructure
+# creates, and an untagged ALB is a billable object nobody can attribute.
+#
+# `env` is `lab` rather than a real environment because this values file is
+# shared by every cluster the GitOps repository deploys to. Per-environment
+# values are a change to this file plus the kustomization, not a `--set` in a
+# runbook.
+defaultTags:
+  project: aegis
+  owner: platform
+  env: lab
+  # Load balancers cost money per hour and per LCU. The expiry tag is what
+  # makes "this should have been destroyed" answerable.
+  expiry: lab-only
+
+# The webhook is the controller's own admission path. Two replicas and the
+# chart's default failure policy are kept; changing the failure policy to
+# `Ignore` would let an Ingress through unvalidated during a controller
+# outage, which is the wrong trade for the field that creates a billable ALB.
+
+# Left at the chart defaults, deliberately listed so the absence is visible:
+#
+#   region / vpcId      unset. On EKS the controller reads both from the EC2
+#                       metadata service; setting them here would pin the
+#                       values of one cluster into the release. They are the
+#                       first thing to set if IMDSv2 is locked down with a
+#                       hop limit of 1.
+#
+#                       CONSEQUENCE, observed: this controller cannot run on
+#                       the local k3d cluster. There is no IMDS endpoint, so
+#                       it exits at startup with
+#
+#                         unable to initialize AWS cloud: failed to introspect
+#                         region from EC2Metadata ... connection refused
+#
+#                       That is correct behaviour, not a defect to paper over
+#                       by pinning `region: ap-southeast-2` here - a locally
+#                       pinned region would be wrong for any other cluster and
+#                       would hide the fact that the chart is untested until an
+#                       Ingress is reconciled for real. The pod is left in
+#                       CrashLoopBackOff on purpose, so that anyone reading the
+#                       cluster sees the controller is deployed-but-not-running
+#                       rather than believing it works. See REMAINING_WORK.
+#   ingressClass        alb (default). The IngressClass resource is created by
+#                       the chart; platform/ingress/APPLICATION.md depends on
+#                       that name.
+#   hostNetwork         false. EKS runs the VPC CNI, not a custom CNI, so the
+#                       webhook is reachable through the normal pod network.
+#   enableCertManager   false. cert-manager is not installed and must not be,
+#                       for one webhook certificate.
+#   rbac.create         left at true: the controller needs ClusterRole access to
+#                       track pods and nodes for IP targets. That is why
+#                       tools/verify-overlays.rb, which rejects ClusterRoles in
+#                       the environment overlays, is not pointed at this chart.

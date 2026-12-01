@@ -1,0 +1,66 @@
+# The AWS Load Balancer Controller, rendered from its upstream Helm chart.
+#
+# This directory holds the controller only: its values, and the render. The
+# Ingress resources themselves live in the per-environment overlays under
+# `overlays/`, because a host, a certificate and a target cluster are
+# environment facts, not platform facts. ADR-0006 is Accepted (2026-12-01):
+# AWS Load Balancer Controller with EKS Pod Identity.
+#
+# ## What works today, and what does not
+#
+# Deploying the controller costs nothing. An ALB exists only once an Ingress
+# with `alb.ingress.kubernetes.io/scheme: internet-facing` is applied, and that
+# is the step that bills. Locally there is no AWS to reconcile against, so this
+# renders and applies, and the webhook is inert until the first Ingress exists.
+#
+# `kubectl kustomize platform/ingress --enable-helm` renders twelve objects:
+# the ServiceAccount, the webhook Secret, ClusterRole and ClusterRoleBinding,
+# leader-election Role and RoleBinding, webhook Service, Deployment, the two
+# webhook configurations, and IngressClass plus IngressClassParams in group
+# elbv2.k8s.aws. Every namespaced one lands in kube-system.
+#
+# Without `--enable-helm` the render fails with:
+#
+#   error: trouble configuring builtin HelmChartInflationGenerator with
+#   config: ...: must specify --enable-helm
+#
+# Helm inflators are off by default. It is called out because every other
+# kustomization in this tree renders without the flag, so the first person to
+# run `kubectl apply -k platform/ingress` gets that error instead of a
+# deployment.
+#
+# ## The release namespace is load-bearing
+#
+# `namespace: kube-system` below is not tidiness. The chart namespaces every
+# object to `.Release.Namespace`, which Kustomize takes from this field, and the
+# Pod Identity association another task creates in aegis-infrastructure is
+# scoped to (cluster, kube-system, aws-load-balancer-controller). Change the
+# namespace and the association binds to nothing.
+#
+# ## No role-arn annotation, on purpose
+#
+# There is no `eks.amazonaws.com/role-arn` anywhere in this directory. EKS Pod
+# Identity resolves the role in AWS from (cluster, namespace, service account)
+# and injects the credential endpoint into the pod; there is no Kubernetes field
+# carrying the role. Anyone who has deployed this controller with IRSA will look
+# for the annotation first. values.yaml says the same thing at the place the
+# annotation would go.
+namespace: kube-system
+
+helmCharts:
+  - name: aws-load-balancer-controller
+    # Chart 1.7.2 (appVersion v2.7.2), Apache-2.0, from the EKS charts
+    # repository, read on 2026-12-01. Same record beside the values it applies
+    # to; values.yaml is the authority for what is set.
+    repo: https://aws.github.io/eks-charts
+    version: 1.7.2
+    releaseName: aws-load-balancer-controller
+    valuesFile: values.yaml
+    # No `includeCRDs`. The chart's only CRDs are IngressClass and
+    # IngressClassParams in elbv2.k8s.aws. `helm upgrade --install` applies the
+    # release's crds/ directory itself; so does the inflator, which follows the
+    # chart's own crds/ handling rather than a `kind: List` wrapper.
+
+# No Ingress is committed here. APPLICATION.md beside this file records what one
+# needs; the real ones are in `overlays/`.
+

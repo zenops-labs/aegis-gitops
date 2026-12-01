@@ -1,0 +1,43 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# The shared data namespace: one PostgreSQL for every environment, not one per
+# environment namespace.
+#
+# This lives in platform/ and not in base/ for exactly that reason. base/ is
+# rendered once per environment by each overlay in overlays/, so a database
+# placed there would become three independent databases, three Services named
+# `postgres` in three namespaces, and three emptyDir volumes that disagree.
+# ADR-0008 decision 1 puts shared infrastructure in its own namespace, and
+# base/network/30-allow-data.yaml already grants every environment egress to
+# `postgres` in `aegis-data`, so this directory is the other half of a rule that
+# until now matched nothing.
+#
+# The pair lines up in both directions:
+#
+#   - client side: base/network/30-allow-data.yaml in each environment
+#     namespace allows egress to namespace aegis-data, pod
+#     app.kubernetes.io/name=postgresql, port 5432, plus the service range.
+#   - server side: networkpolicy.yaml here allows ingress to that same pod from
+#     the three environment namespaces, plus the service range.
+#
+# Kubernetes NetworkPolicy is enforced at both ends; writing only one produces
+# a silent drop with a policy that reads as if it allows the traffic.
+#
+# Pod Security Standards `restricted` is enforced, and satisfied, here. There is
+# no exception to record: postgres.yaml meets every `restricted` control, and
+# the comments there name the two that needed explicit settings to do so.
+namespace: aegis-data
+
+labels:
+  - pairs:
+      project: aegis
+      owner: platform
+    # Not on selectors: `project` and `owner` are namespace-level facts, and a
+    # label change must not become a rollout of the database.
+    includeSelectors: false
+
+resources:
+  - namespace.yaml
+  - postgres.yaml
+  - networkpolicy.yaml

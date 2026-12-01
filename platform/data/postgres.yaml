@@ -1,0 +1,313 @@
+# In-cluster PostgreSQL for the local lab.
+#
+# This replaces a Deployment that was applied from a file in /tmp and could not
+# be reviewed or recreated. Its values are the ones that pod was running with,
+# with four deliberate differences: the version (see `image`), the memory
+# request (128Mi to 256Mi), Pod Security Standards `restricted`, which the
+# ad-hoc pod did not satisfy, and `strategy: Recreate` explained below.
+#
+# It is a lab fixture, not a production database. RDS is the production answer
+# (aegis-project docs/architecture/CLOUD_EKS.md); this exists so the services
+# have something real to talk to on one node.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+  labels:
+    app.kubernetes.io/name: postgresql
+    app.kubernetes.io/component: database
+spec:
+  # One replica and no HPA: two Postgres processes over one emptyDir would be
+  # two unrelated databases behind one Service. Scaling this is a different
+  # design (a StatefulSet with per-replica storage and replication), not a
+  # number in this file.
+  replicas: 1
+  # Recreate, not RollingUpdate. The volume is emptyDir with a single writer,
+  # so a surge pod would start a second postmaster on the node while the first
+  # is still serving. A brief gap is correct; two database processes is not.
+  #
+  #
+  # THE POD TEMPLATE IS IMMUTABLE FOR THIS OBJECT, and that is not a defect.
+  #
+  # The Deployment already on the cluster was created from /tmp with selector
+  # `app: postgres`; this one selects `app.kubernetes.io/name: postgresql`, and a
+  # Deployment's `spec.selector` cannot be changed in place:
+  #
+  #   kubectl diff -k platform/data
+  #   The Deployment "postgres" is invalid: spec.selector: Invalid value:
+  #   {"matchLabels":{"app.kubernetes.io/name":"postgresql"}}: field is immutable
+  #
+  # So the ad-hoc Deployment and Service have to be deleted once, deliberately,
+  # before this can be applied. That is the bootstrap step, not a routine
+  # operation, and it costs the contents of an emptyDir that was never meant to
+  # survive. After that this object is the only writer and every change after it
+  # is a normal apply. `scripts/reseed-dev.sh` rebuilds the schema afterwards.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: postgresql
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: postgresql
+        app.kubernetes.io/component: database
+    spec:
+      # No Kubernetes API calls, so no token in the container.
+      automountServiceAccountToken: false
+      #
+      # Pod-level hardening for PSS `restricted`.
+      #
+      # runAsUser 70 is the `postgres` user in the library image
+      # (postgres:16-alpine, /etc/passwd). Naming the uid rather than the name
+      # is what lets runAsNonRoot be enforced by the kubelet: with a numeric
+      # user it can check the image before starting anything, and an image that
+      # accidentally runs as root is refused instead of published.
+      #
+      # fsGroup 70 is the control that makes `readOnlyRootFilesystem: true`
+      # possible at all. Two things in a Postgres container need to write:
+      # PGDATA on the data volume, and a small temporary area. The volume is
+      # made group-writable for fsGroup by the kubelet; the temporary area is
+      # an emptyDir mounted where the image would otherwise write.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      # 30 seconds is the API default, and it is enough here. Scale-down is not
+      # what needs stopping: the volume is emptyDir, so a terminating postmaster
+      # corrupts nothing (the data is gone with the pod). The stop method below
+      # is what makes shutdown fast and clean.
+      terminationGracePeriodSeconds: 30
+      # PGDATA lives one level BELOW the mounted volume, and that indirection is
+      # the fix for a real crash loop, not decoration.
+      #
+      # With fsGroup the kubelet leaves an emptyDir's root owned by uid 0, gid 70,
+      # mode 2777. uid 70 can write files in it, but the image's entrypoint also
+      # runs `chmod` on the directory it was given, and chmod needs CAP_FOWNER
+      # when you are not the owner. PSS `restricted` mandates drop: [ALL], so
+      # CAP_FOWNER is absent and that chmod fails:
+      #
+      #   chmod: /var/lib/postgresql/data: Operation not permitted
+      #   initdb: error: could not change permissions of directory ...
+      #
+      # `restricted` also refuses adding CAP_CHOWN/CAP_FOWNER back, so the mode
+      # cannot be repaired by privilege. A directory uid 70 CREATES is owned by
+      # uid 70, though, so chmod on it succeeds with no capabilities at all.
+      # Hence: an init container makes the directory, PGDATA points at it, and
+      # the entrypoint's chmod is then legitimate.
+      #
+      # Each step above was reproduced in a busybox probe against this namespace
+      # rather than reasoned about, since the first two attempts at a fix were
+      # both wrong for exactly this reason.
+      initContainers:
+        - name: prepare-pgdata
+          # busybox:1.37 by DIGEST. A mutable tag on an init container that runs
+          # `mkdir` and `chmod` on the database volume is a supply-chain hole:
+          # whoever republishes the tag chooses what those syscalls do. Read
+          # 2026-12-01 with `docker buildx imagetools inspect busybox:1.37`.
+          image: busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+          command:
+            - sh
+            - -c
+            - |
+              set -eu
+              mkdir -p /var/lib/postgresql/data/pgdata
+              chmod 0700 /var/lib/postgresql/data/pgdata
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+      containers:
+        - name: postgres
+          # postgres:16-alpine. DIGEST. The owner specified 16; the ad-hoc pod
+          # that this replaces ran 17, and that divergence is deliberate and
+          # recorded here rather than quietly reconciled to whatever was lying
+          # around. Both are current lines; 16 is the pinned one.
+          #
+          # The digest is the multi-arch index digest of postgres:16-alpine on
+          # Docker Hub, read 2026-12-01 (image 16.16-alpine3.24, built
+          # 2026-11-18):
+          #
+          #   docker buildx imagetools inspect postgres:16-alpine
+          #
+          # An index digest, not one platform's manifest, so the same line
+          # resolves on an arm64 laptop and on an amd64 node. A tag can be
+          # republished; this cannot, and the -alpine variants are rebuilt on
+          # every base-image refresh, so the tag alone would change what runs
+          # between two syncs that nobody reviewed.
+          image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+          imagePullPolicy: IfNotPresent
+          # SIGINT is PostgreSQL's "smart shutdown": finish the current query,
+          # then stop. SIGTERM -- the kubelet's default -- is "fast shutdown",
+          # which aborts in-flight queries. Neither matters much with emptyDir;
+          # it matters when this manifest is copied to an environment where the
+          # volume is persistent, and the difference is invisible until then.
+          #
+          # PID 1 in this image is the postmaster itself, so the signal reaches
+          # the process that can act on it. `shutdownGracePeriod` on the kubelet
+          # is not used: it is a node-level knob and this writes one pod.
+          lifecycle:
+            stopSignal: SIGINT
+          ports:
+            - name: pg
+              containerPort: 5432
+              protocol: TCP
+          env:
+            # The subdirectory the init container creates. See the comment there
+            # for why PGDATA cannot be the mount root under `restricted`.
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          envFrom:
+            # POSTGRES_USER, POSTGRES_PASSWORD and POSTGRES_DB. The Secret is
+            # created out of band, exactly like aegis-api-jwt, and its values
+            # are never in this repository or in a rendered manifest:
+            #
+            #   kubectl -n aegis-data create secret generic aegis-pg \
+            #     --from-literal=POSTGRES_USER=aegis_admin \
+            #     --from-literal=POSTGRES_PASSWORD="$(openssl rand -hex 16)" \
+            #     --from-literal=POSTGRES_DB=aegis
+            #
+            # `envFrom` passes every key in the Secret as an environment
+            # variable. That is acceptable for these three, which the entrypoint
+            # reads. It is not a pattern to copy for a secret a process would
+            # rather read from a file: environment variables show up in
+            # `kubectl describe pod`.
+            #
+            # The three keys are deliberately NOT listed in a `configMapKeyRef`
+            # or as literals here. A literal POSTGRES_USER would be a second
+            # writer for a value the Secret already owns, and the image's
+            # entrypoint only initialises the database on the first boot --
+            # a disagreement would therefore silently produce a database
+            # whose superuser is not the one the migrations connect as.
+            - secretRef:
+                name: aegis-pg
+          # Tuned for a t4g.small lab node: 2 vCPU and 2 GiB, of which the
+          # cluster it shares with Cilium, Argo CD and the observability stack
+          # makes roughly 1.5 GiB available. The request is what the scheduler
+          # reserves; the limit is a small multiple of it, because a limit far
+          # above the request is a promise the node cannot keep. A memory limit
+          # below what Postgres reserves for shared buffers would turn a slow
+          # query into an exit(128+9), so 512Mi leaves headroom over the
+          # default 128MB shared_buffers.
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            # Possible only because of fsGroup, the writable data volume and
+            # the two emptyDir mounts below. The library image's entrypoint
+            # writes /var/run/postgresql (its listen socket) and /tmp; both are
+            # mounted rather than carved out of the image's read-only layer.
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          # STARTUP gives the first boot time to initdb. A fresh emptyDir means
+          # initdb runs every time the pod starts, which on a t4g.small takes a
+          # few seconds but is disk-bound and unbounded in principle; 30 x 2s is
+          # the budget before the kubelet gives up.
+          startupProbe:
+            exec:
+              command: [pg_isready, -U, aegis_admin, -d, aegis]
+            periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 30
+          # READINESS asks the database whether it can serve a connection to
+          # the database the applications use. This is a dependency check, and
+          # that is correct here: during recovery, a restart or a failed
+          # initdb, this pod should not be in the Service endpoints, and the
+          # applications' own readiness should fail with it rather than hang.
+          readinessProbe:
+            exec:
+              command: [pg_isready, -U, aegis_admin, -d, aegis]
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          # LIVENESS opens a TCP connection to 5432 and stops there. It must
+          # NOT run pg_isready or a query.
+          #
+          # The distinction is the whole point. A full disk, a locked table or
+          # a long recovery makes the database unable to answer while the
+          # postmaster is perfectly healthy. A query-based liveness probe would
+          # fail, the kubelet would restart the pod, the restart would discard
+          # the emptyDir, and the "recovery" would be a guaranteed data loss
+          # loop. A TCP check answers the only question liveness may ask: is
+          # the process still listening. If the postmaster wedges badly enough
+          # to stop accepting connections, the kernel still completes the
+          # handshake for a listening socket, so this probe tolerates even
+          # that; it restarts the pod only when the listener is gone, which
+          # means the process is gone.
+          livenessProbe:
+            tcpSocket:
+              port: pg
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            timeoutSeconds: 2
+            failureThreshold: 3
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: run
+              mountPath: /var/run/postgresql
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        # emptyDir, NOT a PersistentVolumeClaim, deliberately.
+        #
+        # A PVC would outlive the lab. It would bind a claim, hold a disk on the
+        # single node, survive `k3d cluster delete` as a dangling volume in
+        # Docker, and become one more thing somebody has to remember to clean
+        # up, times three if somebody ever copies this into base/. The lab
+        # treats the database as rebuildable: `scripts/reseed-dev.sh` recreates
+        # it from the migrations in one command precisely because the data does
+        # not persist. The cost is that a pod restart loses every row, and that
+        # is stated in REMAINING_WORK rather than hidden.
+        #
+        # sizeLimit bounds the volume on the node's disk. Without it this is an
+        # unbounded volume: a runaway table fills the node, and every other pod
+        # on it fails. With it, this pod is evicted and the failure has one
+        # owner.
+        - name: data
+          emptyDir:
+            sizeLimit: 1Gi
+        # The listen socket directory. Mounted because the root filesystem is
+        # read-only and the entrypoint writes here before it drops privileges.
+        - name: run
+          emptyDir:
+            sizeLimit: 16Mi
+        # Temporary space. smallfile is the default; a sort that spills to disk
+        # is capped at this size and fails the query rather than the node.
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  labels:
+    app.kubernetes.io/name: postgresql
+    app.kubernetes.io/component: database
+spec:
+  # ClusterIP only. A LoadBalancer would create a billable cloud object and
+  # expose a database to the internet; there is no version of this Service that
+  # should be reachable from outside the cluster.
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: postgresql
+  ports:
+    - name: pg
+      port: 5432
+      targetPort: pg
+      protocol: TCP

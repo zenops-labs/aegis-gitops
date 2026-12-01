@@ -33,6 +33,13 @@ set -uo pipefail
 KUBECTL="${KUBECTL:-kubectl}"
 OVERLAY_ROOT="${OVERLAY_ROOT:-overlays}"
 
+# platform/data carries ipBlocks too, and they are the ones most likely to be
+# wrong: they describe the cluster they were copied from, and the failure mode
+# is the one this script exists for. Rendered separately from the overlays
+# because it is not per-environment. `platform/ingress` is a Helm chart with no
+# ipBlock and is not checked here.
+PLATFORM_ROOT="${PLATFORM_ROOT:-platform}"
+
 fails=0
 warns=0
 
@@ -86,7 +93,8 @@ main() {
   fi
 
   local overlay rendered cidr
-  for overlay in "${OVERLAY_ROOT}"/*/; do
+  for overlay in "${OVERLAY_ROOT}"/*/ "${PLATFORM_ROOT}"/data/; do
+    [ -d "${overlay}" ] || continue
     rendered="$(kubectl kustomize "${overlay}" 2>/dev/null)" || {
       fail "${overlay} does not render"
       continue

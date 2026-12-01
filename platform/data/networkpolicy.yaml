@@ -1,0 +1,157 @@
+# Postgres network policy for the shared data namespace: default deny, one
+# egress allow for DNS, and one ingress allow from the three environments.
+#
+# This is the receiving half of base/network/30-allow-data.yaml, which lets each
+# environment *send* to this Service. NetworkPolicy is enforced at both ends, so
+# writing one half produces a connection timeout with two policies that each
+# read as if they allow the traffic.
+#
+# TWO PEERS IN THE INGRESS RULE, and both are required. This is the lesson
+# recorded in base/network/30-allow-data.yaml after a shipment pod could not
+# reach its database on 2026-11-25:
+#
+#   1. The namespaceSelector peer matches the client POD. A client that dials a
+#      pod IP directly is admitted by this.
+#   2. The ipBlock peers match the cluster's pod and service ranges, because a
+#      client that dials `postgres.aegis-data.svc.cluster.local` is talking to
+#      a Service VIP, and Cilium evaluates policy against the original
+#      destination before the DNAT that rewrites it to a backend pod IP. A
+#      namespaceSelector alone therefore admits nothing that resolved a Service
+#      name. That asymmetry was the bug: a hand-dialled pod IP worked, the
+#      application did not.
+#
+# The two CIDRs are written out literally. base/cluster-addressing.yaml holds
+# the same numbers, but that object is in an environment namespace and this
+# directory renders on its own, so a cross-namespace reference here would be a
+# reference to something a reader of this file cannot see. Instead
+# tools/verify-network-cidr.sh checks every ipBlock against the live cluster, so
+# a copy to a cluster with a different range fails loudly rather than denying
+# silently. Measured on k3d aegis-lab: pod 10.42.0.0/16, service 10.43.0.0/16.
+# EKS defaults are 10.100.0.0/16 (or the VPC CIDR) and 172.20.0.0/16.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-dns
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: postgresql
+  policyTypes:
+    - Egress
+  egress:
+    # Name resolution, so a future host-based rule cannot be defeated by DNS.
+    # Numeric only, and to kube-dns directly rather than to port 53 anywhere:
+    # a rule that allows 53 to every destination lets a compromised pod
+    # exfiltrate through a DNS tunnel.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-ingress-from-environments
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: postgresql
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        # Peer 1: the client pod, by namespace and label, on port 5432 only.
+        # No podSelector here on purpose: the client is whichever pod in that
+        # namespace dials the database, and the label that would identify it
+        # (aegis-api's) is not on the shipment service. The port is the
+        # narrowing, and each environment's own default-deny decides which of
+        # its pods may even open an egress connection.
+        - namespaceSelector:
+            matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: In
+                values: [aegis-dev, aegis-staging, aegis-prod-sim]
+        # Peer 2: the pod and service address blocks. A connection that arrived
+        # through the `postgres` ClusterIP is seen by the policy as the VIP it
+        # was addressed to, before DNAT rewrites it. See the header.
+        - ipBlock:
+            cidr: 10.42.0.0/16
+        - ipBlock:
+            cidr: 10.43.0.0/16
+      ports:
+        - protocol: TCP
+          port: 5432
+---
+# Default deny for this namespace, one policy per direction, each selecting
+# every pod and carrying no allow rule of its own. A pod's effective policy is
+# the union of the policies selecting it, so the two allows above can only add
+# to this and never widen it from a workload manifest.
+#
+# Namespaced: this applies to aegis-data only, so it and the namespace's Pod
+# Security labels are the complete boundary around the shared database.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+# NATS is not managed by this directory: it is an ad-hoc Deployment from an
+# earlier phase, and this file deliberately does not take ownership of it. But
+# `default-deny-all` above selects it too (empty podSelector matches every pod),
+# so without an explicit allow the broker becomes unreachable the moment this
+# directory is applied.
+#
+# That is not hypothetical - it is what happened. `aegis-shipment` crash-looped
+# with `Connection refused` to NATS while Postgres was reachable and healthy,
+# and the cause was this namespace's own default deny, not the application.
+#
+# Publishing an allow for a workload nobody here owns is the right trade: the
+# alternative is deleting the default deny, which would expose Postgres in the
+# same namespace. The rule is scoped to NATS's port and to the three
+# environment namespaces that run the services.
+#
+# When NATS is brought under management (REMAINING_WORK records it as
+# unmanaged), this policy moves beside it and takes the same labels as the
+# Postgres one.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-ingress-nats
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: nats
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        # Both peers are needed, for the same reason as the Postgres rule: a
+        # namespaceSelector matches the client pod, an ipBlock matches the
+        # Service VIP after DNAT. Only one of them admits a dial by Service name.
+        - namespaceSelector:
+            matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: In
+                values:
+                  - aegis-dev
+                  - aegis-staging
+                  - aegis-prod-sim
+        - ipBlock:
+            cidr: 10.42.0.0/16
+        - ipBlock:
+            cidr: 10.43.0.0/16
+      ports:
+        - port: 4222
+          protocol: TCP
