@@ -4,10 +4,29 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
   - ../../staging
-images:
-  - name: AWS_ACCOUNT_ID.dkr.ecr.ap-southeast-2.amazonaws.com/staging/aegis-api
-    newName: aegis-api
-    newTag: tpfinal
-  - name: AWS_ACCOUNT_ID.dkr.ecr.ap-southeast-2.amazonaws.com/staging/aegis-shipment
-    newName: aegis-shipment
-    newTag: metrics
+
+# The local cluster imports images by TAG (`k3d image import`), so it cannot
+# use the digest the environment overlay pins. Kustomize's `images:` transformer
+# cannot retag a digest-pinned reference - it matches on `name` and the digest
+# makes the name ambiguous - and an override that silently matches nothing is
+# the exact failure mode tools/verify-overlays.rb caught twice while this was
+# being built.
+#
+# A JSON patch is exact: it replaces the whole image string for these two
+# containers and cannot half-match. It is verbose, but a patch that matches
+# nothing fails the render rather than passing quietly.
+patches:
+  - target:
+      kind: Deployment
+      name: aegis-api
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/image
+        value: aegis-api:tpfinal
+  - target:
+      kind: Deployment
+      name: aegis-shipment
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/image
+        value: aegis-shipment:metrics

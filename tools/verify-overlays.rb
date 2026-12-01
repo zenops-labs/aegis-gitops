@@ -57,7 +57,7 @@ LOCAL_TAGS = {
 # registry ID is a sensitive output in aegis-infrastructure. The repository path
 # after it IS knowable (modules/ecr names each repository `${var.env}/${name}`)
 # and is asserted against, so a typo in the path cannot ship.
-ECR_HOST_PLACEHOLDER = "AWS_ACCOUNT_ID.dkr.ecr.ap-southeast-2.amazonaws.com"
+ECR_HOST_PLACEHOLDER = "${AWS_ACCOUNT_ID}.dkr.ecr.ap-southeast-2.amazonaws.com"
 ECR_PATH = { "dev" => "dev", "staging" => "staging", "prod-sim" => "prod-sim" }
 
 def is_digest_ref(img)

@@ -125,8 +125,8 @@ patches:
 # therefore belongs in `newName`.
 images:
   - name: aegis-api:REPLACED-BY-OVERLAY
-    newName: AWS_ACCOUNT_ID.dkr.ecr.ap-southeast-2.amazonaws.com/prod-sim/aegis-api
+    newName: ${AWS_ACCOUNT_ID}.dkr.ecr.ap-southeast-2.amazonaws.com/prod-sim/aegis-api
     digest: sha256:dc726ab83fda8125d0a0f6db6fb7ec464f7aa966776ca14c7a159ce1adc96c96
   - name: aegis-shipment:REPLACED-BY-OVERLAY
-    newName: AWS_ACCOUNT_ID.dkr.ecr.ap-southeast-2.amazonaws.com/prod-sim/aegis-shipment
+    newName: ${AWS_ACCOUNT_ID}.dkr.ecr.ap-southeast-2.amazonaws.com/prod-sim/aegis-shipment
     digest: sha256:bf84cccd44c72dbf5f5c48cb5d2c10ddadd738b66eb4c33b4ebe0ee1628c0c21
