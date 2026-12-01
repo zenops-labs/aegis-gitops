@@ -90,14 +90,43 @@ patches:
                     value: dev
 
 
-# The image tag is environment-specific and set here, not in base/. On a local
-# cluster the image arrives by `k3d image import` and carries a local tag; in a
-# real environment this becomes an ECR reference at a digest. One line per
-# environment keeps "what runs where" a reviewable diff.
+# The image is environment-specific and set here, not in base/. What is written
+# is the EKS shape: the ECR repository path every environment pulls from, with
+# the digest as the one injectable field.
+#
+#   <registry>/<env>/aegis-api@sha256:<digest>
+#     mnemonic           ^^^^^^^^^^^^^^^^^
+#
+# Why the placeholder instead of a real name. `AWS_ACCOUNT_ID` is not an
+# identifier this repository may hold: `aegis-infrastructure` marks the ECR
+# registry ID `sensitive` for exactly that reason. It is also not known until
+# `tofu apply` exists. The repository PATH is knowable now (modules/ecr names a
+# repository `${var.env}/${name}`), so it is written literally; the registry
+# HOST is substituted at deploy time from the tofu output `ecr_repository_urls`:
+# `aws_account_id.dkr.ecr.<region>.amazonaws.com/<env>/<service>`.
+#
+# Why the digest cannot be real yet. Nothing has been pushed to ECR, so no
+# digest exists. Inventing one would be worse than a visible placeholder: a
+# wrong digest fails as ImagePullBackOff and names its own cause. The rules that
+# keep that placeholder from reaching a cluster are in tools/verify-overlays.rb
+# and tools/verify-cloud-readiness.sh; the procedure that fills it in is
+# docs/IMAGE_DIGESTS.md.
+#
+# Why this does not break the local cluster. A server that cannot resolve the
+# registry host rejects the pod as ErrImageNeverPull, so the rendered value is
+# never what the lab runs. The lab applies overlays/local/<env>/ , which keeps
+# the digests below and replaces ONLY the name with the tag `k3d image import`
+# produced. One override, same digests.
+#
+# `name:` must repeat the BASE image's name, not the ECR path. Kustomize's image
+# transformer matches `name` against the image string already in the manifest
+# and has no prefix wildcard, so an entry written as the ECR path matches
+# nothing, silently, and the placeholder reaches the cluster. The ECR path
+# therefore belongs in `newName`.
 images:
   - name: aegis-api:REPLACED-BY-OVERLAY
-    newName: aegis-api
-    newTag: tpfinal
+    newName: AWS_ACCOUNT_ID.dkr.ecr.ap-southeast-2.amazonaws.com/dev/aegis-api
+    digest: sha256:DIGEST_FOR_DEV_AEGIS_API
   - name: aegis-shipment:REPLACED-BY-OVERLAY
-    newName: aegis-shipment
-    newTag: metrics
+    newName: AWS_ACCOUNT_ID.dkr.ecr.ap-southeast-2.amazonaws.com/dev/aegis-shipment
+    digest: sha256:DIGEST_FOR_DEV_AEGIS_SHIPMENT

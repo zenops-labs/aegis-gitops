@@ -6,6 +6,18 @@
 # dependency. Those are the rules that fail silently, so they are asserted here
 # rather than reviewed by eye.
 #
+# Two families of overlay are rendered, and they are deliberately not checked
+# the same way:
+#
+#   overlays/<env>/        what an environment ACTUALLY runs. Must be an image
+#                          reference at a digest, pointing at that environment's
+#                          ECR repository. This is what reaches EKS.
+#   overlays/local/<env>/  the k3d lab. The environment overlay plus ONE
+#                          override, replacing the image name with the tag
+#                          `k3d image import` produced. Asserted to be exactly
+#                          that: the only difference permitted from its parent
+#                          is the two container images.
+#
 # Exit 0 = every assertion held. Exit 1 = at least one did not.
 # Deliberately uses only what is installed: kubectl (for `kustomize`) and the
 # Ruby that ships with macOS for YAML. No new tool is introduced.
@@ -17,6 +29,40 @@ def chk(c, m, fail_box) ; unless c ; puts "   FAIL: #{m}" ; fail_box[0] = 1 ; en
 box = [0]
 root = File.expand_path("..", __dir__)
 Dir.chdir(root)
+
+# Images as rendered, by container name. Used to compare an environment overlay
+# with its local variant.
+def images_by_container(docs)
+  docs.select { |o| o["kind"] == "Deployment" }.each_with_object({}) do |d, acc|
+    (d.dig("spec","template","spec","containers") || []).each do |c|
+      acc["#{d.dig('metadata','name')}/#{c['name']}"] = c["image"]
+    end
+  end
+end
+
+# The tag each local variant is expected to produce. An imported image carries
+# whatever tag the person building it chose, which is why this cannot be derived
+# and is written down once, here, next to the check that enforces it. When the
+# lab gains a registry both this table and overlays/local/ are deleted together.
+LOCAL_TAGS = {
+  "dev"      => { "aegis-api/api" => "aegis-api:tpfinal",
+                  "aegis-shipment/shipment" => "aegis-shipment:metrics" },
+  "staging"  => { "aegis-api/api" => "aegis-api:tpfinal",
+                  "aegis-shipment/shipment" => "aegis-shipment:metrics" },
+  "prod-sim" => { "aegis-api/api" => "aegis-api:tpfinal",
+                  "aegis-shipment/shipment" => "aegis-shipment:metrics" },
+}
+
+# The registry host is a deploy-time substitution, never a literal: the ECR
+# registry ID is a sensitive output in aegis-infrastructure. The repository path
+# after it IS knowable (modules/ecr names each repository `${var.env}/${name}`)
+# and is asserted against, so a typo in the path cannot ship.
+ECR_HOST_PLACEHOLDER = "AWS_ACCOUNT_ID.dkr.ecr.ap-southeast-2.amazonaws.com"
+ECR_PATH = { "dev" => "dev", "staging" => "staging", "prod-sim" => "prod-sim" }
+
+def is_digest_ref(img)
+  img.include?("@sha256:") && !img.split("@", 2).first.include?(":")
+end
 
 { "dev"=>"aegis-dev", "staging"=>"aegis-staging", "prod-sim"=>"aegis-prod-sim" }.each do |env, ns|
   raw = IO.popen(["kubectl","kustomize","overlays/#{env}"], err: [:child, :out], &:read)
@@ -92,20 +138,34 @@ Dir.chdir(root)
         chk(r.dig("limits",f), "#{c['name']} missing limit #{f}", box)
       end
       img = c["image"].to_s
-      # Anchor is the local-cluster tag that `k3d image import` produces. An
-      # imported image has no digest because nothing pushed it to a registry, and
-      # inventing one would be worse than naming the tag honestly. The exception
-      # is therefore narrow and explicit: only this exact tag is allowed to lack
-      # a digest, every other tag-only reference still fails, and :latest always
-      # fails. Remove the exception when the local cluster gains a registry.
-      # A second local anchor for the domain service, which is imported the same
-      # way. Both are removed together when a registry exists.
-      local_anchor = ["aegis-api:tpfinal", "aegis-shipment:metrics"].include?(img)
-      chk(img.include?("@sha256:") || local_anchor,
-          "#{c['name']} image is not a digest: #{img}", box)
+      # The old rule here allowed exactly two literal tag strings, any place
+      # they appeared, because the environment overlays themselves carried
+      # them. That exception is removed, and the rule is not relaxed but
+      # narrowed: an environment overlay must carry a digest, and the only
+      # place a tag may appear is overlays/local/, checked separately below
+      # against what its override is supposed to produce. An imported image has
+      # no digest because nothing pushed it to a registry, and inventing one
+      # would be worse than naming the tag honestly.
+      chk(is_digest_ref(img), "#{c['name']} image is not a digest: #{img}", box)
       chk(!img.include?(":latest"), "#{c['name']} uses :latest", box)
-      chk(!img.match?(/\A[^@]+:[\w.-]+\z/) || local_anchor,
-          "#{c['name']} image carries a tag and no digest: #{img}", box)
+      chk(!img.match?(/\A[^@]+:[\w.-]+\z/), "#{c['name']} image carries a tag and no digest: #{img}", box)
+      # EKS shape: the environment's own ECR repository, at a deploy-time host.
+      chk(img.start_with?("#{ECR_HOST_PLACEHOLDER}/#{ECR_PATH[env]}/"),
+          "#{c['name']} image is not in this environment's ECR repository: #{img}", box)
+      # A digest must never be a placeholder in what an environment runs. This
+      # is the check that keeps an unfilled digest from being synced to EKS, so
+      # it must FAIL -- a warning here is exactly how "two of six digests
+      # updated" ships unnoticed.
+      #
+      # It is RED right now, deliberately, because nothing has been pushed to
+      # ECR yet and all six digests are placeholders. The fail-closed gate for
+      # the tree as it stands is tools/verify-cloud-readiness.sh, which passes;
+      # this file is the promotion gate and turns green when
+      # docs/IMAGE_DIGESTS.md has been followed. Two checks disagreeing about
+      # the same fact would be a bug, so the split is stated in both.
+      digest = img.split("@sha256:", 2).last.to_s
+      chk(digest.match?(/\A[0-9a-f]{64}\z/),
+          "#{c['name']} digest is not a real sha256 (unfilled placeholder?): #{digest}", box)
       %w[startupProbe readinessProbe livenessProbe].each { |p| chk(!c[p].nil?, "#{c['name']} missing #{p}", box) }
 
       # A gRPC-only service has no HTTP paths, so the HTTP-path assertions below
@@ -174,11 +234,44 @@ Dir.chdir(root)
   end
 end
 
-# one writer for replicas: base must not contain the field
+# One writer for replicas: base must not contain the field
 base_raw = IO.popen(["kubectl","kustomize","base"], err: [:child, :out], &:read)
 base_objs = YAML.load_stream(base_raw).compact
 base_objs.select { |o| o["kind"] == "Deployment" }.each do |d|
   chk(d.dig("spec","replicas").nil?, "base/ sets spec.replicas; the overlay must be the only writer", box)
+end
+
+# The local variants. These are what the k3d lab applies, and they are the ONE
+# place a mutable tag is permitted. The assertion is not "a tag is allowed
+# here"; it is "the local variant differs from its environment overlay in the
+# images and nothing else", so the override cannot quietly diverge from the
+# state the environment declares.
+LOCAL_TAGS.each do |env, expected|
+  local_raw = IO.popen(["kubectl","kustomize","overlays/local/#{env}"], err: [:child, :out], &:read)
+  chk($?.success?, "overlays/local/#{env} does not render: #{local_raw.lines.first}", box)
+  next unless $?.success?
+  local_objs = YAML.load_stream(local_raw).compact
+  local_imgs = images_by_container(local_objs)
+  puts "-- local/#{env}: #{local_imgs.values.join(' ')}"
+
+  chk(local_imgs == expected,
+      "local/#{env} images are #{local_imgs.inspect}, expected #{expected.inspect}", box)
+
+  # Strip the images from both renders and require the rest to be identical.
+  # This is the check that keeps the override thin: a second writer for a
+  # replica count, a host or a quota here fails rather than drifting.
+  strip = lambda do |docs|
+    docs.map do |o|
+      o = Marshal.load(Marshal.dump(o))
+      if o["kind"] == "Deployment"
+        (o.dig("spec","template","spec","containers") || []).each { |c| c.delete("image") }
+      end
+      o
+    end
+  end
+  env_objs = YAML.load_stream(IO.popen(["kubectl","kustomize","overlays/#{env}"], &:read)).compact
+  chk(strip.call(local_objs) == strip.call(env_objs),
+      "local/#{env} changes something other than the image; it must be a thin override", box)
 end
 # Platform directories, which the overlays above do not render.
 #

@@ -1,0 +1,38 @@
+# The local-cluster variant of `dev`. ONE override: the image NAME.
+#
+# ## Why this is a thin overlay and not three copies
+#
+# The digests live in overlays/<env>/ and stay there. This file does not
+# restate a version, a replica count or a host — it replaces only the registry
+# prefix with the local tag that `k3d image import` produced. Duplicating the
+# environment overlay here would be a second writer for every field in it, and
+# the two would drift.
+#
+# ## Why the image can be digests AND a tag
+#
+# The outer overlay's `images:` entry matches on the full ECR name, so it does
+# not match after this file has renamed the image; the two overrides therefore
+# do not fight over one field. The outer's digest still lands first, and the
+# result is what the lab runs:
+#
+#   aegis-api:tpfinal
+#
+# kustomize drops a digest when `newTag` is given (an image is either tagged or
+# digested), so the tag is the whole reference and nothing half-replaced
+# survives. That is honest: an imported image genuinely has no digest, because
+# nothing pushed it to a registry.
+#
+# This is the ONLY place a mutable tag is allowed, and tools/verify-overlays.rb
+# allows it in exactly these three directories and refuses it everywhere else.
+# See overlays/local/README.md.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../dev
+images:
+  - name: AWS_ACCOUNT_ID.dkr.ecr.ap-southeast-2.amazonaws.com/dev/aegis-api
+    newName: aegis-api
+    newTag: tpfinal
+  - name: AWS_ACCOUNT_ID.dkr.ecr.ap-southeast-2.amazonaws.com/dev/aegis-shipment
+    newName: aegis-shipment
+    newTag: metrics

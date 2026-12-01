@@ -1,0 +1,13 @@
+# The local-cluster variant of `staging`. See overlays/local/dev/kustomization.yaml
+# for the reasoning; only the environment differs.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../staging
+images:
+  - name: AWS_ACCOUNT_ID.dkr.ecr.ap-southeast-2.amazonaws.com/staging/aegis-api
+    newName: aegis-api
+    newTag: tpfinal
+  - name: AWS_ACCOUNT_ID.dkr.ecr.ap-southeast-2.amazonaws.com/staging/aegis-shipment
+    newName: aegis-shipment
+    newTag: metrics

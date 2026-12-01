@@ -95,6 +95,12 @@ main() {
   local overlay rendered cidr
   for overlay in "${OVERLAY_ROOT}"/*/ "${PLATFORM_ROOT}"/data/; do
     [ -d "${overlay}" ] || continue
+    # overlays/local/ is the k3d lab override, whose children are per-environment
+    # variants rather than overlays themselves. The override changes only image
+    # names, so every ipBlock here is already checked through overlays/<env>/;
+    # rendering this directory fails, and rendering its children would check the
+    # same CIDRs twice.
+    case "${overlay}" in "${OVERLAY_ROOT}"/local/) continue ;; esac
     rendered="$(kubectl kustomize "${overlay}" 2>/dev/null)" || {
       fail "${overlay} does not render"
       continue

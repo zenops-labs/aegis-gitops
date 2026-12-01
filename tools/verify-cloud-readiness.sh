@@ -38,12 +38,39 @@ fail() { printf '  FAIL: %s\n' "$*" >&2; fails=$((fails+1)); }
 warn() { printf '  warn: %s\n' "$*" >&2; warns=$((warns+1)); }
 ok()   { printf '  ok   %s\n' "$*"; }
 
+# Every rendered image must carry a REAL digest: an `@sha256:` followed by 64
+# lowercase hex characters. `contains @sha256:` is not enough, because kustomize
+# happily accepts `sha256:DIGEST_FOR_DEV_AEGIS_API` -- so a digest-shaped
+# placeholder passes a shape check and fails only on the cluster, as an
+# ImagePullBackOff that reads like a registry problem rather than an unfilled
+# variable.
+#
+# Failing here is deliberate and is what makes this script the fail-closed gate
+# for the tree AS IT STANDS. tools/verify-overlays.rb applies the stricter rule
+# (no placeholder may even be committed), and therefore stays red until
+# docs/IMAGE_DIGESTS.md has been executed. Both scripts check the same fact; the
+# two exit statuses differ because they answer two different questions: "may this
+# be promoted?" and "is this tree internally coherent?". Only the first may say
+# no today.
+placeholder_digest() {
+  local images bad
+  images="$(printf '%s\n' "$1" | grep -oE '^\s+image: .*' | awk '{print $2}')"
+  bad="$(printf '%s\n' "${images}" | grep '@sha256:' \
+    | sed -E 's/.*@sha256://' | grep -vE '^[0-9a-f]{64}$' | tr '\n' ' ')"
+  printf '%s' "${bad}"
+}
+
 main() {
   echo "== cloud readiness of the manifests =="
 
   local overlay rendered
   for overlay in "${OVERLAY_ROOT}"/*/; do
     local name; name="$(basename "${overlay}")"
+    # overlays/local/ holds the k3d lab override, which deliberately carries a
+    # mutable tag because `k3d image import` cannot produce a digest. It is
+    # checked by tools/verify-overlays.rb against what the override is supposed
+    # to produce; it is not an environment and must not be measured as one.
+    [ "${name}" = "local" ] && continue
     rendered="$(kubectl kustomize "${overlay}" 2>/dev/null)" || { fail "${name}: does not render"; continue; }
 
     # 1. Every Deployment runs more than one replica, or is documented as
@@ -89,14 +116,38 @@ main() {
       warn "${name}: uses hostPath or hostNetwork; verify this is intended on a managed node"
     fi
 
-    # 6. Every image must be pinned. A tag can be republished; a digest cannot.
+    # 6. Every image must be pinned, and it must be pinned to the right thing.
+    #
+    # This was a `warn` while the environment overlays carried local tags
+    # (`aegis-api:tpfinal`), on the reasoning that the person reading the output
+    # would notice. They did not have to: the line is one of roughly twenty and
+    # it said "accepted locally", which reads as a decision rather than a
+    # defect. It is an error now. The overlays express the EKS reference
+    # directly, so an overlay that reaches this branch is one somebody would
+    # have synced to EKS with the wrong image, and a warning is not the right
+    # severity for that.
+    #
+    # The mutable tags still have to exist somewhere, because the k3d lab has no
+    # registry and `k3d image import` produces a tag with no digest. They live
+    # in overlays/local/, which this loop does not render. When there is no
+    # overlays/local/, this check has nothing left to exempt.
     local images tagless
     images="$(printf '%s' "${rendered}" | grep -oE '^\s+image: .*' | awk '{print $2}')"
-    tagless="$(printf '%s\n' "${images}" | grep -v '@sha256:' | grep -v 'REPLACED-BY-OVERLAY' | tr '\n' ' ')"
+    tagless="$(printf '%s\n' "${images}" | grep -v '@sha256:' | tr '\n' ' ')"
     if [ -n "$(printf '%s' "${tagless}" | tr -d ' ')" ]; then
-      warn "${name}: image(s) not digest-pinned: ${tagless} (accepted locally, recorded as a deployment task)"
+      fail "${name}: image(s) not digest-pinned: ${tagless} -- a mutable tag cannot run on EKS"
     else
-      ok "${name}: images are digest-pinned or overlay-supplied"
+      ok "${name}: images are digest-pinned"
+    fi
+
+    # 6b. A digest that is structurally a digest can still be a placeholder.
+    # See placeholder_digest above for why this fails rather than warns.
+    local bad_digest
+    bad_digest="$(placeholder_digest "${rendered}")"
+    if [ -n "$(printf '%s' "${bad_digest}" | tr -d ' ')" ]; then
+      fail "${name}: digest is not a real sha256 (unfilled placeholder): ${bad_digest} -- see docs/IMAGE_DIGESTS.md"
+    else
+      ok "${name}: every digest is 64 hex characters"
     fi
 
     # 7. miss nothing that would exceed a quota. A ResourceQuota that the
@@ -136,7 +187,8 @@ main() {
 #   - single replica is correct here and has no PDB, because a second postgres
 #     over one emptyDir would be a second database. A PDB would be a lie about
 #     availability that nothing can provide.
-#   - the image must be digest-pinned, not merely "accepted locally".
+#   - the image must be digest-pinned and the digest must be a real one, not
+#     merely sha256-shaped.
 #   - the liveness probe must not touch the database, on the one workload in
 #     this tree where the dependency and the process are the same thing.
 check_platform() {
