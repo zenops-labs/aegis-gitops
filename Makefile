@@ -32,3 +32,18 @@ cluster-status: ## Show node, CNI and Cilium pod state
 .PHONY: verify-cni
 verify-cni: ## Fail if anything but Cilium is providing the CNI or enforcing policy
 	@./scripts/verify-cni.sh
+
+# The two AWS-facing targets take their arguments from the environment, so
+# `make teardown-preview` is safe to run any time and `make smoke` cannot be run
+# by accident without a namespace.
+#
+# A missing NS fails here rather than inside the script, where the message would
+# be about an empty argument rather than about the missing variable.
+.PHONY: smoke
+smoke: ## Smoke-test a deployed environment through its ALB: make smoke NS=aegis-dev (needs AEGIS_TOKEN)
+	@test -n "$(NS)" || { echo 'NS is required, e.g. make smoke NS=aegis-dev' >&2; exit 2; }
+	@./scripts/smoke-test.sh "$(NS)"
+
+.PHONY: teardown-preview
+teardown-preview: ## Print what scripts/teardown-eks.sh would delete; deletes nothing
+	@./scripts/teardown-eks.sh --dry-run

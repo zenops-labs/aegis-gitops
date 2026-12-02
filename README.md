@@ -2,7 +2,7 @@
 
 The desired state of everything inside the cluster, reconciled from Git.
 
-**Status: deployed locally.** Argo CD is installed on the single-node `k3d-aegis`
+**Status: deployed locally.** Argo CD is installed on the single-node `k3d-aegis-lab`
 cluster and reconciles this repository into three environments. The measured
 state, including drift and rollback timings, is in [`argocd/EVIDENCE.md`](argocd/EVIDENCE.md).
 What the manifests deliberately do **not** do is in [`REMAINING_WORK.md`](REMAINING_WORK.md).

@@ -9,7 +9,33 @@
 set -euo pipefail
 
 readonly NAMESPACE="kube-system"
-readonly SERVER_NODE="k3d-aegis-server-0"
+
+# This script inspects the k3s node's process and files through docker, so it is
+# meaningless against any other context. Run against the EKS cluster it reported
+# seven failures about a cluster that has no k3s in it: every one of them was
+# true and none of them was a finding. Refusing is the only answer that cannot be
+# mistaken for one.
+KUBE_CONTEXT="$(kubectl config current-context 2>/dev/null || true)"
+case "${KUBE_CONTEXT}" in
+  k3d-*) ;;
+  *)
+    printf 'current context is "%s", not a k3d cluster.\n' "${KUBE_CONTEXT:-<none>}" >&2
+    printf 'verify-cni.sh inspects the k3s node through docker and cannot answer for it.\n' >&2
+    printf 'Use: kubectl config use-context k3d-<cluster>, or KUBECONFIG=<k3d kubeconfig>.\n' >&2
+    exit 2 ;;
+esac
+
+# The container k3d names for the single server node. k3d's convention is
+# "k3d-<cluster>-server-<n>", so the cluster name is the only variable and it is
+# read from k3d rather than assumed. The previous literal, "k3d-aegis-server-0",
+# named a cluster that does not exist on this machine (the local cluster is
+# "aegis-lab", so its node is "k3d-aegis-lab-server-0"): every docker exec then
+# failed silently, and the checks that read the node reported a false failure
+# while the cluster was healthy.
+CLUSTER_NAME="${CLUSTER_NAME:-$(k3d cluster list --no-headers 2>/dev/null \
+  | awk 'NR==1 { print $1 }')}"
+readonly CLUSTER_NAME
+readonly SERVER_NODE="k3d-${CLUSTER_NAME}-server-0"
 failures=0
 
 ok()   { printf '  \033[32mok\033[0m   %s\n' "$*"; }

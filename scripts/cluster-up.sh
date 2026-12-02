@@ -49,10 +49,15 @@ readonly API_PORT="${API_PORT:-127.0.0.1:6550}"
 # metrics-server is deliberately NOT disabled. It is the only thing that makes
 # `kubectl top` work, and measured memory is the number the rest of this phase
 # depends on. Its footprint is bounded in infra/local/metrics-server.
-readonly DISABLE_PACKAGES="traefik,servicelb"
+#
+# The disables are passed as individual --k3s-arg flags in create_cluster. There
+# is deliberately no single string constant for them: a constant nothing reads is
+# a second description of the flags that can drift from the ones actually passed.
 
-readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-readonly REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# `readonly NAME=value` masks a failed command substitution (shellcheck SC2155).
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+readonly SCRIPT_DIR REPO_ROOT
 
 log() { printf '==> %s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
