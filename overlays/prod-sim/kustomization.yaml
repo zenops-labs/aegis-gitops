@@ -100,15 +100,15 @@ patches:
       - op: add
         path: /spec/replicas
         value: 2
-  # The environment name the workload reports.
-  #
-  # A strategic-merge patch, matched by container and variable NAME. The earlier
-  # JSON6902 form addressed `env/0/value` positionally and silently overwrote
-  # LISTEN_ADDR when base/ was reordered -- the container then failed with
-  # `invalid socket address syntax`, a symptom that names nothing about the
-  # overlay. Matching by name cannot drift when base/ changes.
   # The domain service. One writer for replicas: base/ omits the field entirely
   # and this overlay sets it, so an HPA can later own it without contention.
+  #
+  # One replica, not two, and that is a capacity decision rather than a product
+  # one. Three t4g.small nodes give 33 pod slots shared by four Applications,
+  # and a lab overlay that provokes no real traffic should not hold a second
+  # slot. The shipment disruption budget is minAvailable: 0
+  # (base/tenancy/disruption-budgets.yaml), so a single replica can still be
+  # evicted and drained.
   - target:
       kind: Deployment
       name: aegis-shipment
@@ -118,7 +118,14 @@ patches:
       metadata:
         name: aegis-shipment
       spec:
-        replicas: 2
+        replicas: 1
+  # The environment name the workload reports.
+  #
+  # A strategic-merge patch, matched by container and variable NAME. The earlier
+  # JSON6902 form addressed `env/0/value` positionally and silently overwrote
+  # LISTEN_ADDR when base/ was reordered -- the container then failed with
+  # `invalid socket address syntax`, a symptom that names nothing about the
+  # overlay. Matching by name cannot drift when base/ changes.
   - target:
       kind: Deployment
       name: aegis-api
