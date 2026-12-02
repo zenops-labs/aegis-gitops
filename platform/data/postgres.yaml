@@ -165,6 +165,20 @@ spec:
             # for why PGDATA cannot be the mount root under `restricted`.
             - name: PGDATA
               value: /var/lib/postgresql/data/pgdata
+          # The stock value is 5, and that is the bug behind every PoolTimedOut
+          # seen in this lab. One database is shared by three environments,
+          # each running a service with its own pool, so five connections are
+          # exhausted before the first environment finishes starting. The image
+          # default assumes one application per database.
+          #
+          # 100 costs memory only per OPEN connection, not per allowed one, so
+          # the limit is nominal until a client actually connects. Capping the
+          # clients matters more than raising this: see the pool-size env in
+          # overlays/.
+          command:
+            - postgres
+            - -c
+            - max_connections=100
           envFrom:
             # POSTGRES_USER, POSTGRES_PASSWORD and POSTGRES_DB. The Secret is
             # created out of band, exactly like aegis-api-jwt, and its values

@@ -47,6 +47,26 @@ patches:
         value:
           name: AEGIS_ALLOW_PLAINTEXT_DB
           value: "1"
+  # Pool size, because ONE database serves all three environments.
+  #
+  # The service defaults to 10 connections. Three environments x 10 exceeds a
+  # stock PostgreSQL's `max_connections = 5` before the first replica is ready,
+  # and the symptom is `PoolTimedOut` - an error that names neither the pool nor
+  # the database's limit.
+  #
+  # Both halves are fixed: platform/data raises max_connections to 100, and each
+  # environment is capped here so the total stays far below it (3 x 5 = 15). The
+  # cap is the part that scales: adding a fourth environment costs 5 more
+  # connections rather than 10.
+  - target:
+      kind: Deployment
+      name: aegis-shipment
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: AEGIS_DB_POOL_SIZE
+          value: "5"
   # The Ingress host. base/ carries a placeholder that resolves nowhere
   # (.invalid is reserved by RFC 2606 and can never be registered), so a
   # missing patch produces a load balancer that answers no hostname rather than
@@ -156,5 +176,5 @@ images:
     digest: sha256:dc726ab83fda8125d0a0f6db6fb7ec464f7aa966776ca14c7a159ce1adc96c96
   - name: aegis-shipment:REPLACED-BY-OVERLAY
     newName: ${AWS_ACCOUNT_ID}.dkr.ecr.ap-southeast-2.amazonaws.com/staging/aegis-shipment
-    digest: sha256:bf84cccd44c72dbf5f5c48cb5d2c10ddadd738b66eb4c33b4ebe0ee1628c0c21
+    digest: sha256:a89da3279561a239701e9b04fd96dff445408954a4b7c21e89eee7c18cd33284
 

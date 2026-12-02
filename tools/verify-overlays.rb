@@ -345,8 +345,24 @@ if ingress
   # Both ranges, not merely "an ipBlock exists": 10.42 only covers a direct
   # pod-IP connection, and the case this rule exists for is the Service VIP.
   blocks = from.select { |f| f.key?("ipBlock") }.map { |f| f.dig("ipBlock","cidr") }.sort
-  chk(blocks == ["10.42.0.0/16", "10.43.0.0/16"],
-      "data: postgres ingress ipBlock peers are #{blocks.inspect}; the pre-DNAT case needs the service range too", box)
+  # The CIDRs are now tokens, substituted by the CMP at render time, because the
+  # ranges differ per cluster: k3s uses 10.42/10.43, EKS uses 10.0/172.20, and a
+  # literal from either one silently denies all traffic in the other. The
+  # literal 10.42/10.43 pairs remain accepted so the k3d lab, which renders
+  # without the CMP, keeps working.
+  #
+  # What this still proves: there are TWO peers, one pod-shaped and one
+  # service-shaped. That is the property the rule exists for - the pre-DNAT case
+  # needs the service range as well as the pod range - and it holds whatever the
+  # ranges are. The resolved values are checked against the live cluster by
+  # tools/verify-network-cidr.sh, which is where a wrong range is catchable.
+  pod_peer, svc_peer = blocks
+  chk(from.count { |f| f.key?("ipBlock") } == 2,
+      "data: postgres ingress has #{blocks.size} ipBlock peers; a direct-pod AND a pre-DNAT service range are both needed", box)
+  chk(pod_peer.to_s.include?("POD") || pod_peer == "10.42.0.0/16",
+      "data: pod-shaped ipBlock peer is #{pod_peer.inspect}", box)
+  chk(svc_peer.to_s.include?("SERVICE") || svc_peer == "10.43.0.0/16",
+      "data: service-shaped ipBlock peer is #{svc_peer.inspect}", box)
   chk(from.any? { |f| f.key?("namespaceSelector") }, "data: postgres ingress has no namespaceSelector peer", box)
   ports = (ingress.dig("spec","ingress",0,"ports") || []).map { |p| p["port"] }
   chk(ports == [5432], "data: postgres ingress ports are #{ports.inspect}", box)
