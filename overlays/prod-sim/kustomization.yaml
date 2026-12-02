@@ -170,6 +170,26 @@ patches:
 # and has no prefix wildcard, so an entry written as the ECR path matches
 # nothing, silently, and the placeholder reaches the cluster. The ECR path
 # therefore belongs in `newName`.
+  # No Ingress in this overlay, and that is a COST decision rather than a
+  # feature one. An Ingress creates a real AWS load balancer, billed hourly plus
+  # per LCU; three environments meant three ALBs, about $1.60/day of a $15.00
+  # ceiling for endpoints that prove nothing `dev` does not.
+  #
+  # The production answer is not one ALB per namespace either. It is a single
+  # shared ALB with a host rule per environment, via
+  # `alb.ingress.kubernetes.io/group.name`, which is documented in
+  # docs/ARCHITECTURE_SHOWCASE.md and deliberately not used here: a shared group
+  # is a cross-namespace resource, so deleting one environment's Ingress would
+  # edit a load balancer the others depend on.
+  - target:
+      kind: Ingress
+      name: aegis-api
+    patch: |-
+      $patch: delete
+      apiVersion: networking.k8s.io/v1
+      kind: Ingress
+      metadata:
+        name: aegis-api
 images:
   - name: aegis-api:REPLACED-BY-OVERLAY
     newName: ${AWS_ACCOUNT_ID}.dkr.ecr.ap-southeast-2.amazonaws.com/prod-sim/aegis-api

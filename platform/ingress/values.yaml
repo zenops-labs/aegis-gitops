@@ -28,9 +28,22 @@
 # else here is a default; each line below exists because the default is wrong
 # for this cluster or because somebody would otherwise have to guess.
 #
-# `replicaCount: 2` is the chart default and stays. One replica is a single
-# point of failure for every LoadBalancer and Ingress in the cluster, and the
-# chart only emits a PodDisruptionBudget above one replica.
+# `replicaCount: 1`, NOT the chart default of 2.
+#
+# Two was the original choice and it was right for availability: one replica is
+# a single point of failure for every LoadBalancer and Ingress in the cluster,
+# and the chart only emits a PodDisruptionBudget above one.
+#
+# It is one for a capacity reason, and the capacity is hard rather than
+# advisory. A t4g.small allocates 11 pods per node (the VPC CNI ENI ceiling),
+# so three nodes give 33 slots for the whole stack: Argo CD is seven, kube-system
+# is eleven, three environments plus a database and a broker take the rest. The
+# second replica did not fit and the controller sat Pending.
+#
+# The trade is stated rather than hidden: during a controller restart, no new
+# Ingress reconciles and the webhook briefly has no backend. Existing load
+# balancers keep serving, because their target groups live in AWS and are not
+# driven by the controller. Set this back to 2 when the nodes are larger.
 #
 # `serviceAccount.name: aws-load-balancer-controller` with `create: false`:
 # this is the half of the Pod Identity pair that is easy to miss. The EKS Pod
@@ -62,9 +75,15 @@
 # and says `AccessDenied` -- but it is diagnosed in aegis-infrastructure, not
 # here. There is no annotation in this file to fix.
 
-replicaCount: 2
+replicaCount: 1
 
-clusterName: aegis-eks
+# Cluster facts. See the note further down: pods cannot reach IMDS on this
+# cluster, so neither of these can be discovered. Change both when this release
+# is applied to another cluster.
+region: ap-southeast-2
+vpcId: vpc-077337fc53d932c8a
+
+clusterName: lab-aegis
 
 # The controller image at a digest rather than the chart's tag. A tag can be
 # republished; a digest cannot. Read 2026-12-01 with
@@ -114,27 +133,27 @@ defaultTags:
 
 # Left at the chart defaults, deliberately listed so the absence is visible:
 #
-#   region / vpcId      unset. On EKS the controller reads both from the EC2
-#                       metadata service; setting them here would pin the
-#                       values of one cluster into the release. They are the
-#                       first thing to set if IMDSv2 is locked down with a
-#                       hop limit of 1.
+#   region / vpcId      SET EXPLICITLY below, because IMDS is not reachable
+#                       from pods on this cluster. Nodes here have no launch
+#                       template, so they get the default IMDSv2 hop limit of 1
+#                       and a pod cannot reach 169.254.169.254. The controller
+#                       exits with
 #
-#                       CONSEQUENCE, observed: this controller cannot run on
-#                       the local k3d cluster. There is no IMDS endpoint, so
-#                       it exits at startup with
+#                         failed to introspect vpcID from EC2Metadata or Node
+#                         name ... status code: 401
 #
-#                         unable to initialize AWS cloud: failed to introspect
-#                         region from EC2Metadata ... connection refused
+#                       This was predicted here as "the first thing to set if
+#                       IMDSv2 is locked down with a hop limit of 1", and that
+#                       is precisely what happened.
 #
-#                       That is correct behaviour, not a defect to paper over
-#                       by pinning `region: ap-southeast-2` here - a locally
-#                       pinned region would be wrong for any other cluster and
-#                       would hide the fact that the chart is untested until an
-#                       Ingress is reconciled for real. The pod is left in
-#                       CrashLoopBackOff on purpose, so that anyone reading the
-#                       cluster sees the controller is deployed-but-not-running
-#                       rather than believing it works. See REMAINING_WORK.
+#                       Pinned rather than discovered, and that is the honest
+#                       trade: these two values are cluster facts, so they are
+#                       wrong if this release is pointed at another cluster.
+#                       They are therefore marked below as the values to change
+#                       when that happens, and the alternative - giving every
+#                       node a launch template with a hop limit of 2 - is
+#                       recorded in the deployment guide as the more portable
+#                       fix for a cluster that will be copied.
 #   ingressClass        alb (default). The IngressClass resource is created by
 #                       the chart; platform/ingress/APPLICATION.md depends on
 #                       that name.

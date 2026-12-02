@@ -165,20 +165,25 @@ spec:
             # for why PGDATA cannot be the mount root under `restricted`.
             - name: PGDATA
               value: /var/lib/postgresql/data/pgdata
-          # The stock value is 5, and that is the bug behind every PoolTimedOut
-          # seen in this lab. One database is shared by three environments,
-          # each running a service with its own pool, so five connections are
-          # exhausted before the first environment finishes starting. The image
-          # default assumes one application per database.
+          # No `command:` and no `args:`. The image's entrypoint is what runs
+          # `initdb` when PGDATA has no PG_VERSION, and overriding either half
+          # of it skips that step entirely:
           #
-          # 100 costs memory only per OPEN connection, not per allowed one, so
-          # the limit is nominal until a client actually connects. Capping the
-          # clients matters more than raising this: see the pool-size env in
-          # overlays/.
-          command:
-            - postgres
-            - -c
-            - max_connections=100
+          #   command:  replaces the entrypoint -> nothing initialises PGDATA
+          #   args:     replaces its default arguments -> same failure
+          #
+          # Both were tried against this cluster and both produced
+          #
+          #   could not access the server configuration file
+          #   "/var/lib/postgresql/data/pgdata/postgresql.conf": No such file
+          #
+          # `max_connections` is therefore NOT set here. The official image
+          # already defaults it to 100, which is why the override was never
+          # needed: the PoolTimedOut failures that prompted it came from the
+          # CLIENTS, and they are fixed on the client side with
+          # AEGIS_DB_POOL_SIZE=5 per environment. If a server-side tuning knob is
+          # ever genuinely required, it belongs in a postgresql.conf mounted
+          # into PGDATA, not in the container's argv.
           envFrom:
             # POSTGRES_USER, POSTGRES_PASSWORD and POSTGRES_DB. The Secret is
             # created out of band, exactly like aegis-api-jwt, and its values

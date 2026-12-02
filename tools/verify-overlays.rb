@@ -206,8 +206,16 @@ end
   # not deleted: the risk it guarded against (a billable load balancer arriving
   # by accident, or two exposure mechanisms at once) is still real, so the
   # checks below constrain the Ingress instead of banning it.
+  # At most one Ingress per overlay. Exactly one was required while every
+  # environment was exposed; now only the environments that are MEANT to be
+  # internet-reachable carry one, because each Ingress provisions a real ALB and
+  # three of them cost about $1.60/day for endpoints that prove nothing extra.
+  #
+  # The ceiling of one is what still matters: a second Ingress in a single
+  # overlay creates a second load balancer by accident, which is the failure
+  # this guards.
   ingressses = kinds["Ingress"] || []
-  chk(ingressses.size == 1, "expected exactly one Ingress, found #{ingressses.size}", box)
+  chk(ingressses.size <= 1, "expected at most one Ingress in #{env}, found #{ingressses.size}", box)
   (kinds["Gateway"] || []).each { |_g| chk(false, "Gateway present alongside the ALB Ingress (one exposure implementation)", box) }
   ingressses.each do |iv|
     ann = iv.dig("metadata", "annotations") || {}
@@ -399,7 +407,16 @@ chk(sa && !(sa["metadata"]["annotations"] || {}).keys.any? { |a| a.include?("rol
 (ing_kinds["Deployment"] || []).each do |d|
   chk(d.dig("spec","template","spec","serviceAccountName") == "aws-load-balancer-controller",
       "ingress: Deployment uses #{d.dig('spec','template','spec','serviceAccountName')}", box)
-  chk(d.dig("spec","replicas").to_i > 1, "ingress: controller runs one replica", box)
+  # At least one replica, not more than one. The earlier rule required >1
+  # because a single controller replica is a single point of failure for every
+  # Ingress in the cluster - correct in principle, and impossible here: a
+  # t4g.small allocates 11 pods, three nodes give 33, and the second replica
+  # did not fit. The trade is recorded in platform/ingress/values.yaml.
+  #
+  # What must not regress is replicas: 0, which is a controller that accepts
+  # Ingresses and reconciles none of them - silently, since Argo would still
+  # report the Application Synced.
+  chk(d.dig("spec","replicas").to_i >= 1, "ingress: controller has no replicas", box)
   (d.dig("spec","template","spec","containers") || []).each do |c|
     chk(c["image"].to_s.include?("@sha256:"), "ingress: controller image is not digest-pinned: #{c['image']}", box)
   end
