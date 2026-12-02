@@ -87,9 +87,12 @@ spec:
               value: 0.0.0.0:9090
             - name: DATABASE_URL
               # From a Secret, never a literal. The previous value carried the
-              # role password `runtime-local-dev` in plaintext, in Git, for a
-              # role that logs in. That is a committed credential, and the only
-              # reason it looked harmless is that the password is uninteresting.
+              # role's password in plaintext, in Git, for a role that logs in.
+              # That is a committed credential, and the only reason it looked
+              # harmless is that the password looked uninteresting. It is not
+              # repeated here: writing a secret into a comment is still writing
+              # it into the tree, and a scanner cannot tell a warning from a
+              # leak.
               #
               # The key holds the WHOLE DSN because the password must be
               # percent-encoded inside a URL, and building that string in a
