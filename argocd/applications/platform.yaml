@@ -11,28 +11,34 @@
 # - Each can be pruned or disabled independently while it is being debugged,
 #   without taking the rest with it.
 #
-# This file currently declares NO Applications, and that is the correct state
-# rather than an omission. Every platform component — Cilium (ADR-0009),
-# Prometheus/Loki/Tempo/Grafana (ADR-0010), and policy (ADR-0007, unaccepted) —
-# is being written by another workstream in this same narrow cluster. Declaring
-# an Application for a path that does not exist yet produces an `OutOfSync`
-# error that says nothing true; declaring one for a path another workstream is
-# about to create hands two writers the same objects, which is exactly the
-# FailOnSharedResource failure this repository is built to prevent.
+# `platform/data` now has an Application (wave 1, below). It was the largest
+# gap this repository had: the in-cluster PostgreSQL that every environment's
+# DATABASE_URL points at existed only because somebody ran `kubectl apply -k`
+# by hand on the lab. On a fresh EKS cluster nothing created it, so every
+# shipment pod crash-looped on
 #
-# So this file is the designated place, and it stays empty until the manifests
-# land. When one lands, add its Application here with the next sync wave.
+#   failed to lookup address information: Name or service not known
 #
-# The wave convention, fixed now so the first one to land does not invent it:
+# for a Service that was nobody's declared state. A dependency that only exists
+# if a human remembers is not a dependency, it is an assumption.
 #
-#   wave 0   CNI (Cilium). Special case, see below — not a normal Application.
-#   wave 1   metrics backend and the policy engine, because everything later
-#            is observed or governed by them
+# `platform/ingress` is deliberately still absent. The AWS Load Balancer
+# Controller renders a Helm chart, which needs `--enable-helm`, and it is
+# installed with its CRDs in a documented step (ADR-0006). Making it an
+# Application would need either the CMP to handle Helm or a separately pinned
+# chart release; neither is done, so the honest state is "installed by hand,
+# recorded in the deployment guide" rather than a green Application that
+# silently renders nothing.
+#
+# The wave convention, fixed now so the first component to land does not invent
+# its own:
+#
+#   wave 0   CNI (Cilium). Special case, see below - not a normal Application.
+#   wave 1   metrics backend, the policy engine, and the shared database
 #   wave 2   log and trace backends, and the OTel collector they receive from
-#   wave 3   query surfaces (Grafana) and the sync-failure alert, which needs
-#            the metrics backend from wave 1 to exist
-#   wave 4   application workloads. These are NOT in this file; the
-#            ApplicationSet generates them from overlays/.
+#   wave 3   query surfaces (Grafana) and the sync-failure alert
+#   wave 4   application workloads. NOT in this file; the ApplicationSet
+#            generates them from overlays/.
 #
 # Wave numbers affect creation order, not steady state. A wave does nothing to
 # the ordering of a later sync of an already-created Application.
@@ -53,4 +59,38 @@ apiVersion: v1
 kind: List
 metadata:
   name: platform-applications
-items: []
+items:
+  - apiVersion: argoproj.io/v1alpha1
+    kind: Application
+    metadata:
+      name: platform-data
+      namespace: argocd
+      labels:
+        project: aegis
+        owner: platform
+        component: data
+      annotations:
+        # Wave 1: the shared database. Every environment's DATABASE_URL names
+        # postgres.aegis-data.svc.cluster.local, so this must exist before the
+        # workload Applications first sync. Nothing enforces that ordering for
+        # an already-created Application, which is why the workloads tolerate
+        # it: shipment crash-loops and recovers, and readiness reports the
+        # dependency honestly instead of claiming health it does not have.
+        argocd.argoproj.io/sync-wave: "1"
+    spec:
+      project: aegis
+      source:
+        repoURL: https://github.com/zenops-labs/aegis-gitops.git
+        targetRevision: HEAD
+        path: platform/data
+        kustomize: {}
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: aegis-data
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - CreateNamespace=true
+          - ServerSideApply=true
