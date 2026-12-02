@@ -143,6 +143,23 @@ would catch a provider-schema break on every pull request. No workflow exists.
 No `tofu plan` job is proposed: a plan needs credentials, and the repository's own
 rule is that no cloud action happens without an approval recorded for it.
 
+### 4.5 Not every check can be applied where it was written
+
+Three of this repository's four checkers run on a laptop against a **live
+cluster**, and that is worth stating before anyone automates them:
+
+| Check | Needs | Runnable on a pull request? |
+| --- | --- | --- |
+| `verify-overlays.rb` | `kubectl` (`kubectl kustomize`), Ruby | yes, no cluster |
+| `verify-argocd.sh` | `helm`, `kubectl`, Ruby, Go; downloads the chart | yes, no cluster (needs network) |
+| `verify-cloud-readiness.sh` | `kubectl kustomize`, Ruby | yes, no cluster |
+| `verify-network-cidr.sh` | **a live cluster** (reads the `kubernetes` Service) | **no** — post-merge only |
+
+`verify-argocd.sh` is the one to be careful about automating: it renders the
+chart from `https://argoproj.github.io/argo-helm`, so a pull-request job depends
+on a third-party network endpoint and on the chart version still existing. A pin
+that cannot be fetched is a red pipeline that says nothing about the change.
+
 ## 5. Summary
 
 | Question | `aegis-api` | `aegis-shipment` | `aegis-gitops` | `aegis-infrastructure` |

@@ -471,14 +471,18 @@ acting as another identity, not about acquiring rights.
 
 ## 4. Measured latency
 
-Measured 2026-12-02 from the operator's laptop, against the live ALB for
-`aegis-dev`, over plain HTTP with the host header the Ingress routes on.
+Measured from the operator's laptop against the live ALB for `aegis-dev`, over
+plain HTTP with the host header the Ingress routes on. Two load balancers
+existed during the session, because the Ingress was replaced mid-session, so
+both are recorded.
 
 ```bash
-curl -s -o /dev/null -w '%{time_total}\n' \
-  -H 'Host: aegis-dev.aegis.invalid' \
-  http://k8s-aegisdev-aegisapi-b46f9b1454-780449199.ap-southeast-2.elb.amazonaws.com/healthz
+curl -s -o /dev/null \
+  -w '%{time_total} %{time_connect} %{time_starttransfer} %{http_code}\n' \
+  -H 'Host: aegis-dev.aegis.invalid' http://<alb-dns-name>/healthz
 ```
+
+**Load balancer `…-780449199`**, measured while it was the live one:
 
 | Run | Total | Connect | TTFB | Status | Body |
 | --- | --- | --- | --- | --- | --- |
@@ -488,25 +492,40 @@ curl -s -o /dev/null -w '%{time_total}\n' \
 
 `GET /readyz` returned 200 in 0.334 s.
 
-**How to read these numbers, and how not to.** Three sequential samples from one
-laptop are not a latency benchmark. What they do show is:
+**Load balancer `…-416596192`**, which replaced it minutes later:
 
-- **Connect time is ~60% of total.** That is not the application; it is the TCP
-  and TLS-less handshake to an ALB in Sydney from a laptop, plus DNS. A
-  connection-reusing client would see the TTFB figure, not the total.
-- TTFB and total are within 1 ms of each other, so the body is negligible: these
-  are status endpoints returning two bytes.
+| Run | Total | Connect | TTFB | Status |
+| --- | --- | --- | --- | --- |
+| 1 | 0.518 s | 0.271 s | 0.517 s | 200 |
+| 2 | 0.352 s | 0.176 s | 0.352 s | 200 |
+| 3 | 0.332 s | 0.166 s | 0.332 s | 200 |
+| 4 | 0.331 s | 0.166 s | 0.330 s | 200 |
+| 5 | 0.330 s | 0.165 s | 0.330 s | 200 |
+
+`GET /readyz` returned 200 in 0.345 s.
+
+The first request against a fresh load balancer is the slow one (0.518 s); once
+the ALB's node is warm the steady state is **0.33 s total, of which 0.165 s is
+connect**. The DNS name of the first load balancer no longer resolves, which is
+the same fact stated the other way: these numbers belong to a load balancer that
+does not exist any more, and re-running them requires re-creating the ALB.
+
+**How to read these numbers, and how not to.** Five sequential samples from one
+laptop are not a latency benchmark. What they do show:
+
+- **Connect time is about half of total.** That is not the application: it is
+  DNS plus the TCP handshake to a load balancer in Sydney from a laptop. A
+  connection-reusing client sees the TTFB figure.
+- TTFB and total differ by under 1 ms, so the body is negligible — these are
+  status endpoints returning two bytes.
 - **This measures the health endpoints, not the API's work.** `/healthz` answers
-  without touching PostgreSQL or NATS, by design. It is the correct target for an
-  ALB health check precisely because it does not depend on them — and for the
-  same reason it says nothing about request latency for a real call.
+  without touching PostgreSQL or NATS, by design; that is what makes it the right
+  ALB health check and what makes it silent about request latency for a real call.
 
-No load test was run. `k6` is installed, but AEGIS-065 (load baseline and
-failure experiments) is `Awaiting approval`, so a benchmark would be work the
-project has not authorised. There is therefore **no throughput or p99 figure**
-for this deployment, and none is implied.
-
----
+No load test was run. `k6` is installed, but AEGIS-065 (load baseline and failure
+experiments) is `Awaiting approval`, so a benchmark would be work the project has
+not authorised. There is therefore **no throughput or p99 figure** for this
+deployment, and none is implied.
 
 ## 5. Resource usage
 
@@ -534,13 +553,15 @@ Against **1930m** allocatable CPU and **1399552Ki** (~1.37 GiB) allocatable
 memory per node. Requests are what the scheduler promises; they are not what the
 processes use, and in this cluster they understate the pressure considerably:
 
-- **Pod slots are the binding constraint, not CPU.** 31 of 33 slots are used
+- **Pod slots are the binding constraint, not CPU.** 31 of 33 slots were used
+  at the time of measurement (28 pods were running later in the same session,
+  as a debug pod completed and a failing deployment was replaced)
   while CPU requests sit at a third of capacity. §3.2 explains why.
-- **The Argo CD workloads report no requests at all** even though
-  `argocd/bootstrap/values.yaml` sets them for every container. `helm get
-  manifest argocd` shows `resources: {}` for all five. That is a defect in the
-  release, not a measurement, and it is recorded in
-  `docs/DEPLOYMENT_EKS.md` §11.
+- **The Argo CD pods report no requests at all**, although
+  `argocd/bootstrap/values.yaml` sets them for every container and
+  `helm template` with that file renders them correctly. The installed release
+  therefore is not running this file; that is a defect in the deployed state, not
+  a measurement, and it is recorded in `docs/DEPLOYMENT_EKS.md` §11.
 - **Memory limits are close to the node's allocatable**, so a leak in one pod can
   OOM a neighbour. That is a consequence of a 16-pod sum on a 1.37 GiB node, and
   the reason every manifest carries limits rather than requests alone.
