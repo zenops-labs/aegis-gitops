@@ -56,13 +56,23 @@ spec:
           # `docker buildx imagetools inspect nats:2.11-alpine`.
           image: nats:2.11-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00
           args:
+            # JetStream is REQUIRED, and its absence was a real deployment
+            # failure rather than a design choice:
+            #
+            #   Error: Setup("stream creation failed: jetstream unavailable")
+            #
+            # The service creates a stream at startup, so a broker without
+            # JetStream is not a broker this system can use. The store lives on
+            # an emptyDir, so it survives a container restart but not a pod
+            # reschedule - which matches the database next door, and is what
+            # "the lab treats its data as rebuildable" means in practice.
+            - --jetstream
+            - --store_dir=/tmp/nats
             # A write directory under /tmp, because the root filesystem is
-            # read-only below. NATS needs somewhere for its lock file; with no
-            # JetStream there is no message store to protect.
+            # read-only below.
             - --addr=0.0.0.0
             - --port=4222
             - --http_port=8222
-            - --store_dir=/tmp/nats
           ports:
             - name: client
               containerPort: 4222
@@ -105,7 +115,7 @@ spec:
       volumes:
         - name: store
           emptyDir:
-            sizeLimit: 64Mi
+            sizeLimit: 256Mi
 ---
 apiVersion: v1
 kind: Service
