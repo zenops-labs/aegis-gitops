@@ -191,6 +191,33 @@ SQL
 SELECT format('ALTER ROLE %I LOGIN PASSWORD %L', :'role', :'pw')
 \gexec
 SQL
+
+  # The role has to be able to READ THE TABLES, and membership in the runtime
+  # role does not give it that.
+  #
+  # The migrations GRANT SELECT/INSERT/UPDATE to `aegis_shipment_runtime`
+  # explicitly. A per-environment role created afterwards inherits NOTHING from
+  # that role: `GRANT aegis_shipment_runtime TO <role>` grants the ability to
+  # SET ROLE, not the role's table privileges. The result was a service that
+  # connected, authenticated, and then failed every query with
+  #
+  #   permission denied for table outbox
+  #
+  # which reads as a broken migration and is actually a missing grant. Adding
+  # the role AS A MEMBER of the runtime role and then granting the runtime
+  # role's privileges explicitly is what closes it. Both statements are
+  # idempotent.
+  kubectl -n "${NAMESPACE}" exec -i "deploy/${DEPLOYMENT}" -- \
+    psql -U "${ADMIN}" -d "${DB}" -v ON_ERROR_STOP=1 -v role="${role}" <<'SQL' >/dev/null
+SELECT format('GRANT aegis_shipment_runtime TO %I', :'role')
+\gexec
+SELECT format('GRANT SELECT, INSERT, UPDATE ON shipment, outbox TO %I', :'role')
+\gexec
+SELECT format('GRANT SELECT, INSERT ON shipment_event TO %I', :'role')
+\gexec
+SELECT format('GRANT USAGE ON SCHEMA public TO %I', :'role')
+\gexec
+SQL
   unset creds password
 
   log "verifying the deferrable constraint survived"
