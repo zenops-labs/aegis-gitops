@@ -551,6 +551,74 @@ change, because a failure caused by two edits cannot be attributed to either.
 
 ---
 
+### 3.12 The kernel data plane: from a NetworkPolicy to a `tc` hook
+
+**Status: Verified** on `lab-aegis`, 2026-12-03. Every step below was read from the
+live cluster or the node, and the command is named.
+
+A `NetworkPolicy` is an intention. The chain that turns it into a kernel decision
+has four links, and each one leaves a visible object:
+
+```
+NetworkPolicy (networking.k8s.io/v1)            what the team wrote
+   |  policy controller in aws-node
+   v
+PolicyEndpoint (networking.k8s.aws/v1alpha1)     resolved to pod IPs and host IPs
+   |  aws-eks-nodeagent, aws-network-policy-agent v1.4.0-eksbuild.4
+   v
+BPF programs loaded and maps updated            LoadBpfFile, updateEbpfMap-*
+   |
+   v
+tc filter on each pod ENI, ingress and egress   direct-action, jited
+```
+
+**1. The controller resolves selectors to addresses.** `kubectl -n aegis-staging get
+policyendpoints -o yaml` shows, for `allow-alb-to-api`, the pod selector, the CIDR,
+the port, and two `podSelectorEndpoints` entries that pair each pod's IP with the
+host it runs on. The policy names pods; the kernel can only match addresses, so this
+translation is what makes enforcement possible at all. Every environment namespace
+has its own set of these objects, generated from the policies.
+
+**2. The agent programs the kernel.** The `aws-eks-nodeagent` container runs
+privileged with `NET_ADMIN`, and its image is distroless: there is no shell in it.
+Its metrics port is `8162`. The eBPF SDK call counters, read from `/metrics` on all
+three nodes, show the work it has done: `LoadBpfFile` 14 to 18 times per node,
+`attachIngressBPFProbe` and `attachEgressBPFProbe` 7 to 10 times per node, and
+`updateEbpfMap-ingress` and `updateEbpfMap-egress` each 126 to 168 times per node.
+
+**3. The kernel holds the hook.** On node `ip-10-0-12-242`, every pod ENI carries a
+`tc` filter in both directions:
+
+```
+$ tc filter show dev eniaa82c69971c ingress
+filter protocol all pref 1 bpf chain 0 handle 0x1 handle_egress direct-action not_in_hw id 104 ... jited
+$ tc filter show dev eniaa82c69971c egress
+filter protocol all pref 1 bpf chain 0 handle 0x1 handle_ingress direct-action not_in_hw id 103 ... jited
+```
+
+`direct-action` means the program returns a verdict itself, with no second
+classifier pass. `jited` means the program runs as native code, not interpreted
+bytecode. The program is attached to the pod's own interface, so the decision is
+made before the packet reaches the pod's network namespace.
+
+**What was not found, and is not claimed.**
+
+- **No per-packet drop counter.** The `:8162/metrics` endpoint exposes policy
+  programming latency, policy setup latency, and eBPF SDK call counts. It has no
+  counter of dropped or denied packets. A probe that is denied moves none of
+  them. The map-update counters did move between two scrapes, but that was pod
+  churn from the probe's own pod, not a packet verdict. Drop telemetry is a feature
+  this agent version does not expose.
+- **No measured `O(1)` claim.** The maps are hash maps, which is why lookup is
+  expected to be constant-time on average. That is a property of the data structure,
+  not a measurement here, and no benchmark was run.
+- **The path `/sys/fs/bpf/globals/aws` does not exist on the node.** The pinned-map
+  location was assumed, not found. The maps are reachable through the `tc` programs,
+  but their pin path was not identified.
+- **The denial is an RST, not a silent drop.** See §3.10 and `verify-network-policy.sh`.
+
+The evidence commands are in `docs/DEMO_SCREENSHOT_GUIDE.md`, section 3.
+
 ## 4. Measured latency
 
 Measured from the operator's laptop against the live ALB for `aegis-dev`, over
@@ -672,3 +740,42 @@ plausible numbers.
 The last two are the ones to fix first if this becomes more than a lab: a
 snapshot server with no authentication and an unenforced digest rule are both
 stated in `REMAINING_WORK.md`, and both are documented rather than hidden.
+
+## 7. Phase 2 blueprint: progressive canary delivery
+
+**Status: Proposed. Nothing in this section is built or measured.** It describes
+the next step after this lab, so a reader can see where the platform goes. Each
+claim below is a design intent to be verified before adoption.
+
+Current state: one Argo CD Application per environment, and a rollout that replaces
+pods all at once. There is no traffic split and no automatic rollback.
+
+```mermaid
+flowchart LR
+  ALB[ALB] --> GW[Istio ingress gateway]
+  GW -->|90 percent| V1[stable subset, aegis-api v1]
+  GW -->|10 percent| V2[canary subset, aegis-api v2]
+  V2 --> AR{AnalysisRun<br/>Prometheus error rate and p95}
+  AR -->|pass| PROMOTE[weight to 100]
+  AR -->|fail| ROLL[weight to 0, stable kept]
+```
+
+- **Traffic split.** Argo Rollouts owns the weights and writes them into an Istio
+  `VirtualService`. The stable and canary pods are two `DestinationRule` subsets.
+- **Automatic rollback.** An `AnalysisRun` queries Prometheus. If the canary's error
+  rate or p95 latency breaches the threshold, the weight returns to zero and the
+  stable version keeps serving. The metrics this needs already exist in the
+  observability stack (§5), but the gate has never run.
+- **Blast radius and the database.** A canary that writes a new schema can break
+  the stable version too, because both read the same database. The migration must be
+  expand, then contract: add the new column or table, deploy code that tolerates both
+  shapes, and remove the old shape only after the rollout completes. The outbox table
+  is the riskiest place for this, because consumers read it.
+- **Ambient or sidecar.** Istio ambient runs a per-node proxy at layer 4 and adds a
+  waypoint proxy only where layer 7 is needed. The sidecar model injects a proxy into
+  every pod. Ambient is lighter, but it changes where NetworkPolicy and mTLS
+  decisions are made, and that interaction with the VPC CNI policy agent (§3.12)
+  would have to be tested by packet, as §3.10 requires. Neither option is chosen.
+- **Argo CD.** Rollouts and the mesh both mutate fields that Argo CD compares with Git.
+  The repository does not yet use `ignoreDifferences` for this. It would be needed,
+  and it would be a narrow, named exception, not a blanket setting.

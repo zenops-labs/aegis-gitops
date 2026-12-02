@@ -2,20 +2,21 @@
 
 The desired state of everything inside the cluster, reconciled from Git.
 
-**Status: deployed locally.** Argo CD is installed on the single-node `k3d-aegis-lab`
-cluster and reconciles this repository into three environments. The measured
-state, including drift and rollback timings, is in [`argocd/EVIDENCE.md`](argocd/EVIDENCE.md).
-What the manifests deliberately do **not** do is in [`REMAINING_WORK.md`](REMAINING_WORK.md).
+> **New to this project? Start with [`docs/PROJECT_STORY.md`](docs/PROJECT_STORY.md).**
+> It follows one shipment request from the load balancer to the kernel, and explains
+> why each part exists. The screenshot procedure is in
+> [`docs/DEMO_SCREENSHOT_GUIDE.md`](docs/DEMO_SCREENSHOT_GUIDE.md).
 
-Read the next paragraph before trusting anything below it.
+**Status: deployed on Amazon EKS** (`lab-aegis`, `ap-southeast-2`). Argo CD reads this
+repository from GitHub and reconciles it into four environments: `dev`, `staging`,
+`prod-sim` and `platform-data`. The measured state is in
+[`docs/DEPLOYMENT_EKS.md`](docs/DEPLOYMENT_EKS.md) and
+[`docs/ARCHITECTURE_SHOWCASE.md`](docs/ARCHITECTURE_SHOWCASE.md). What the manifests
+deliberately do **not** do is in [`REMAINING_WORK.md`](REMAINING_WORK.md).
 
-> **The cluster fetches this repository from an in-cluster snapshot server, not
-> from GitHub.** The repository is local-only by policy, so the GitHub remote has
-> no manifests. `argocd/lab/git-daemon.yaml` serves a snapshot so that drift and
-> rollback could be observed at all. It has no authentication and needs a manual
-> republish after every commit. It is deleted, and the four `repoURL` values plus
-> the AppProject's `sourceRepos` are switched back, the moment the manifests are
-> pushed. Until then, "GitOps from GitHub" is not what is being demonstrated.
+The sections below that mention `k3d`, Cilium and an in-cluster snapshot server
+describe the earlier local lab. They are kept as history. The EKS deployment does not
+use them: it reads GitHub directly, and its data plane is the VPC CNI policy agent.
 
 ## Responsibility
 
