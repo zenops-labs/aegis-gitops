@@ -86,7 +86,19 @@ spec:
             - name: AEGIS_METRICS_ADDR
               value: 0.0.0.0:9090
             - name: DATABASE_URL
-              value: postgres://aegis_shipment_runtime:runtime-local-dev@postgres.aegis-data.svc.cluster.local:5432/aegis
+              # From a Secret, never a literal. The previous value carried the
+              # role password `runtime-local-dev` in plaintext, in Git, for a
+              # role that logs in. That is a committed credential, and the only
+              # reason it looked harmless is that the password is uninteresting.
+              #
+              # The key holds the WHOLE DSN because the password must be
+              # percent-encoded inside a URL, and building that string in a
+              # manifest is how a password containing `@` or `/` silently
+              # produces a DSN that authenticates to the wrong place.
+              valueFrom:
+                secretKeyRef:
+                  name: aegis-shipment-db
+                  key: database-url
             - name: NATS_URL
               value: nats://nats.aegis-data.svc.cluster.local:4222
             - name: AEGIS_CONSUME_IN_PROCESS

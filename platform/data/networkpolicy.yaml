@@ -83,9 +83,9 @@ spec:
         # through the `postgres` ClusterIP is seen by the policy as the VIP it
         # was addressed to, before DNAT rewrites it. See the header.
         - ipBlock:
-            cidr: 10.42.0.0/16
+            cidr: CLUSTER_POD_CIDR_PLACEHOLDER
         - ipBlock:
-            cidr: 10.43.0.0/16
+            cidr: CLUSTER_SERVICE_CIDR_PLACEHOLDER
       ports:
         - protocol: TCP
           port: 5432
@@ -149,9 +149,9 @@ spec:
                   - aegis-staging
                   - aegis-prod-sim
         - ipBlock:
-            cidr: 10.42.0.0/16
+            cidr: CLUSTER_POD_CIDR_PLACEHOLDER
         - ipBlock:
-            cidr: 10.43.0.0/16
+            cidr: CLUSTER_SERVICE_CIDR_PLACEHOLDER
       ports:
         - port: 4222
           protocol: TCP

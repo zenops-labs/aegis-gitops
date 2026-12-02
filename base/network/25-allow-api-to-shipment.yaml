@@ -43,7 +43,7 @@ spec:
             matchLabels:
               app.kubernetes.io/name: aegis-shipment
         - ipBlock:
-            cidr: 10.43.0.0/16
+            cidr: CLUSTER_SERVICE_CIDR_PLACEHOLDER
       ports:
         - protocol: TCP
           port: 50051

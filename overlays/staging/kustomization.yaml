@@ -20,6 +20,33 @@ resources:
 # YAML lets a repeated `patches:` key replace an earlier one with no error at
 # all, which is the two-writers-one-field bug this repository forbids.
 patches:
+  # The in-cluster PostgreSQL has no TLS listener, so a `sslmode=require` DSN
+  # cannot connect to it. The service refuses plaintext by DEFAULT - its error
+  # names both alternatives - and that default is correct:
+  #
+  #   Error: "DATABASE_URL has no sslmode, so the connection would be plaintext.
+  #   Set sslmode=verify-full (RDS) or sslmode=require."
+  #
+  # This patch sets the explicit opt-out, and it is scoped to the LAB overlays
+  # on purpose. base/ keeps the strict posture, so a future production overlay
+  # inherits a service that will not silently talk plaintext to a database. The
+  # variable has to be set deliberately, per environment, by someone who has
+  # decided the hop is trusted.
+  #
+  # What that costs, stated rather than implied: the node-to-pod hop carries
+  # the database password and every row in the clear inside the VPC. Acceptable
+  # for a two-day lab whose database is an emptyDir that dies with the pod;
+  # not acceptable for anything holding real data, which is why the variable is
+  # here and not in base/.
+  - target:
+      kind: Deployment
+      name: aegis-shipment
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: AEGIS_ALLOW_PLAINTEXT_DB
+          value: "1"
   # The Ingress host. base/ carries a placeholder that resolves nowhere
   # (.invalid is reserved by RFC 2606 and can never be registered), so a
   # missing patch produces a load balancer that answers no hostname rather than
@@ -130,3 +157,4 @@ images:
   - name: aegis-shipment:REPLACED-BY-OVERLAY
     newName: ${AWS_ACCOUNT_ID}.dkr.ecr.ap-southeast-2.amazonaws.com/staging/aegis-shipment
     digest: sha256:bf84cccd44c72dbf5f5c48cb5d2c10ddadd738b66eb4c33b4ebe0ee1628c0c21
+

@@ -45,7 +45,7 @@ spec:
           port: 53
     - to:
         - ipBlock:
-            cidr: 10.43.0.10/32
+            cidr: CLUSTER_DNS_IP_PLACEHOLDER
       ports:
         - protocol: UDP
           port: 53
