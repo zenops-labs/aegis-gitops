@@ -1,0 +1,57 @@
+# Ingress from the load balancer to the API, and from nothing else.
+#
+# ## Why this file had to exist before enforcement was switched on
+#
+# The default-deny policy in 00 denies ALL ingress in the namespace. The only
+# ingress allow in this directory was api -> shipment on 50051. Nothing admitted
+# the load balancer on 8080.
+#
+# That was invisible while the cluster ran with `--enable-network-policy=false`:
+# the policies were applied, listed by `kubectl get networkpolicy`, and enforced
+# by nothing. Turning the CNI's policy agent on without this file would have
+# taken the only external entry point offline, and the symptom -- an ALB whose
+# targets go unhealthy for no visible reason -- looks like a load balancer fault
+# rather than a missing rule.
+#
+# ## Why an ipBlock and not a pod or namespace selector
+#
+# The ALB is not a pod and has no namespace. It is an AWS resource whose ENIs
+# sit in the public subnets, and with `target-type: ip` the packet that reaches
+# the pod has the ALB node's address as its source. A NetworkPolicy cannot name
+# an AWS security group, so the peer has to be the address range those ENIs live
+# in.
+#
+# ## Why the value is a placeholder
+#
+# Hardcoding a subnet is the failure described in ARCHITECTURE_SHOWCASE 3.6: a
+# literal copied from another cluster is a valid policy that matches nothing and
+# silently denies everything. The value is substituted at render time from
+# `aegis-repo-env`, alongside the service, pod and DNS ranges.
+#
+# ## Why the range is safe
+#
+# The public subnets are 10.0.1.0/24 and 10.0.2.0/24; the smallest
+# network-aligned supernet that contains both is 10.0.0.0/22. Pod and node
+# addresses are allocated from 10.0.11.0/24 and 10.0.12.0/24, which are outside
+# it, so this rule does not admit any other environment's pods. It admits the
+# ALB, the NAT gateway and two unallocated /24s, on port 8080 only, to pods
+# labelled aegis-api.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-alb-to-api
+  labels:
+    app.kubernetes.io/part-of: aegis
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: aegis-api
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: CLUSTER_ALB_CIDR_PLACEHOLDER
+      ports:
+        - protocol: TCP
+          port: 8080

@@ -10,3 +10,4 @@ resources:
   - 20-allow-telemetry.yaml
   - 25-allow-api-to-shipment.yaml
   - 30-allow-data.yaml
+  - 40-allow-alb-ingress.yaml
