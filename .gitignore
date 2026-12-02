@@ -74,3 +74,4 @@ coordination/reports/**/raw/
 # Regenerated from the pinned chart version in kustomization.yaml, so the
 # archive is a build artefact rather than desired state.
 platform/ingress/charts/
+!docs/screenshots/*.log

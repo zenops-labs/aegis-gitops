@@ -1,0 +1,28 @@
+
+== EKS on Graviton, and Argo CD reconciling four applications
+
+NAME                                             STATUS   ROLES    AGE    VERSION                ARCH    INSTANCE-TYPE
+ip-10-0-12-115.ap-southeast-2.compute.internal   Ready    <none>   115m   v1.34.12-eks-9adbfea   arm64   t4g.small
+ip-10-0-12-242.ap-southeast-2.compute.internal   Ready    <none>   116m   v1.34.12-eks-9adbfea   arm64   t4g.small
+ip-10-0-12-40.ap-southeast-2.compute.internal    Ready    <none>   117m   v1.34.12-eks-9adbfea   arm64   t4g.small
+
+NAME            SYNC STATUS   HEALTH STATUS
+dev             Synced        Healthy
+platform-data   Synced        Healthy
+prod-sim        Synced        Healthy
+staging         Synced        Healthy
+
+4 of 4 applications Synced and Healthy
+
+--- aegis-dev
+NAME                              READY   STATUS        RESTARTS       AGE
+aegis-api-64bb55dd98-lrj5q        1/1     Running       0              103m
+aegis-netprobe                    1/1     Terminating   0              39s
+aegis-shipment-5d7f74c9cb-q2jwl   1/1     Running       6 (111m ago)   114m
+
+--- aegis-data
+NAME                       READY   STATUS    RESTARTS   AGE
+nats-dd67b89d7-5f8ch       1/1     Running   0          114m
+postgres-d789874cb-6rxv5   1/1     Running   0          114m
+
+[section complete]

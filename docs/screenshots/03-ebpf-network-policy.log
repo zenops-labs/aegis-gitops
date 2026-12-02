@@ -1,0 +1,66 @@
+
+== Kernel-level NetworkPolicy enforcement: cross-namespace RST, data plane open
+
+
+0. the targets must be listening before a denial means anything
+  ok   aegis-staging/aegis-shipment:50051 has a ready endpoint (10.0.12.211)
+  ok   aegis-staging/aegis-api:8080 has a ready endpoint (10.0.12.152)
+  ok   aegis-staging/aegis-api has 2 Ready replica(s): its /readyz call to shipment:50051 is working
+
+1. a probe pod can start in aegis-dev
+  ok   probe aegis-netprobe is Ready
+
+2. cross-environment traffic must be DENIED
+  ok   aegis-dev -> aegis-staging/aegis-shipment:50051 denied (RST, refused)
+  ok   aegis-dev -> aegis-staging/aegis-api:8080 denied (RST, refused)
+
+3. the data plane must still be OPEN
+  ok   aegis-dev -> aegis-data/postgres:5432 open
+  ok   aegis-dev -> aegis-data/nats:4222 open
+
+4. DNS resolution must still work
+  ok   cluster DNS resolves a service name from aegis-dev
+
+all network-policy checks passed
+verify-network-policy exit status: 0
+
+NAMESPACE        NAME                                    AGE
+aegis-data       allow-egress-dns-d62qv                  117m
+aegis-data       allow-ingress-from-environments-gcbwc   117m
+aegis-data       allow-ingress-nats-c7pnr                117m
+aegis-data       default-deny-all-cmd2g                  117m
+aegis-dev        allow-alb-to-api-br6sh                  117m
+aegis-dev        allow-api-to-shipment-egress-5xghc      117m
+aegis-dev        allow-api-to-shipment-ingress-djm82     117m
+aegis-dev        allow-egress-dns-j5ts4                  117m
+aegis-dev        allow-egress-nats-lbr6w                 117m
+aegis-dev        allow-egress-postgres-xf469             117m
+aegis-dev        allow-egress-telemetry-m6dws            117m
+aegis-dev        allow-egress-valkey-6s869               117m
+aegis-dev        default-deny-all-2lks5                  117m
+aegis-prod-sim   allow-alb-to-api-fb5hq                  107m
+aegis-prod-sim   allow-api-to-shipment-egress-ldtv9      107m
+aegis-prod-sim   allow-api-to-shipment-ingress-kkss5     117m
+aegis-prod-sim   allow-egress-dns-2c5hc                  107m
+aegis-prod-sim   allow-egress-nats-mqxrq                 117m
+aegis-prod-sim   allow-egress-postgres-57r54             117m
+aegis-prod-sim   allow-egress-telemetry-g9m59            117m
+aegis-prod-sim   allow-egress-valkey-4whlg               117m
+aegis-prod-sim   default-deny-all-svvss                  117m
+aegis-staging    allow-alb-to-api-mllhp                  117m
+aegis-staging    allow-api-to-shipment-egress-968tp      117m
+aegis-staging    allow-api-to-shipment-ingress-zgmpv     117m
+aegis-staging    allow-egress-dns-dkvpm                  117m
+aegis-staging    allow-egress-nats-krws7                 117m
+aegis-staging    allow-egress-postgres-875bg             117m
+aegis-staging    allow-egress-telemetry-rjxds            117m
+aegis-staging    allow-egress-valkey-f44cg               117m
+aegis-staging    default-deny-all-qfw5f                  117m
+argocd           argocd-application-controller-7mbzh     117m
+argocd           argocd-dex-server-984bx                 117m
+argocd           argocd-notifications-controller-zq7qs   117m
+argocd           argocd-redis-cth8j                      117m
+argocd           argocd-repo-server-swcvl                117m
+argocd           argocd-server-j2wpm                     117m
+
+[section complete]

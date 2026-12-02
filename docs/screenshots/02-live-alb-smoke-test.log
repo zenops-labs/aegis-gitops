@@ -1,0 +1,30 @@
+
+== Live ALB, end to end: authenticated 8-step smoke test
+
+token minted in memory (688 characters, value not shown)
+
+==> discovering the ALB and its host from ingress aegis-dev/aegis-api
+      alb:  k8s-aegisdev-aegisapi-b46f9b1454-416596192.ap-southeast-2.elb.amazonaws.com
+      host: aegis-dev.aegis.invalid
+PASS  healthz (HTTP 200)
+PASS  readyz (HTTP 200)
+==> creating a shipment with Idempotency-Key smoke-1796251143-66822
+PASS  create shipment (HTTP 201)
+PASS  created shipment 4e50f5c0-7bc5-4ad9-aa1a-5145fe3b2eaa
+==> replaying the same request with the same Idempotency-Key
+PASS  replay returns the original (200, not 201) (HTTP 200)
+PASS  replay returned the same shipment (4e50f5c0-7bc5-4ad9-aa1a-5145fe3b2eaa)
+==> advancing created -> in_transit (legal)
+PASS  legal transition (HTTP 200)
+==> advancing in_transit -> delivered (legal)
+PASS  legal transition to delivered (HTTP 200)
+==> requesting delivered -> in_transit (illegal)
+PASS  illegal transition is refused (HTTP 409)
+==> reading the tracking timeline
+PASS  events (HTTP 200)
+PASS  events returned 3 event(s)
+
+all 8 steps passed against aegis-dev (aegis-dev.aegis.invalid)
+smoke-test exit status: 0
+
+[section complete]
