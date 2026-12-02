@@ -226,8 +226,8 @@ Names and purposes only; values are generated per deployment.
 | --- | --- | --- | --- | --- |
 | `aegis-pg` | `aegis-data` | `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` | Credentials for the shared PostgreSQL 16. Read with `envFrom`, which creates the superuser on first boot and is never consulted again — a disagreement here silently yields a database whose owner is not the one the migrations connect as. | `platform/data/postgres.yaml` |
 | `aegis-shipment-db` | each of `aegis-dev`, `aegis-staging`, `aegis-prod-sim` | `database-url` | The **whole DSN** for that environment's database role, password included. One per environment because three environments share one database and each gets its own role. `scripts/seed-env.sh` reads this and nothing else. | `base/workload/shipment-deployment.yaml` |
-| `aegis-api-jwt` | each of the three environment namespaces | the signing key | Token signing key, per environment, so a token minted for `dev` is not valid in `staging`. | `base/workload/deployment.yaml` |
-| `aegis-repo-env` | `argocd` | `AWS_ACCOUNT_ID`, `CLUSTER_SERVICE_CIDR`, `CLUSTER_POD_CIDR`, `CLUSTER_DNS_IP` | The four values the CMP plugin substitutes at render time. The account ID is here rather than in an overlay because an account identifier must not be committed; the three CIDRs are here because they differ per cluster and a wrong one produces a **valid** NetworkPolicy that denies everything. | `repoServer.envFrom` and the sidecar |
+| `aegis-api-jwt` | each of the three environment namespaces | `JWT_KEY` | The RSA **public** key the API verifies tokens with. The private key never enters the cluster: it stays on the operator's machine and exists only to mint short-lived tokens. Per environment, so a token minted for `dev` is not valid in `staging`. | `base/workload/deployment.yaml` |
+| `aegis-repo-env` | `argocd` | `AWS_ACCOUNT_ID`, `CLUSTER_SERVICE_CIDR`, `CLUSTER_POD_CIDR`, `CLUSTER_DNS_IP`, `CLUSTER_ALB_CIDR` | The five values the CMP plugin substitutes at render time. The account ID is here rather than in an overlay because an account identifier must not be committed; the four CIDRs are here because they differ per cluster and a wrong one produces a **valid** NetworkPolicy that denies everything. `CLUSTER_ALB_CIDR` is the public-subnet supernet the load balancer's ENIs live in, and it is the only peer that can admit the ALB on 8080. | `repoServer.envFrom` and the sidecar |
 | `aegis-gitops-repo` | `argocd` | four keys: repository type, URL, and the credential (username/password or an SSH key) | Argo CD's credential for the Git remote. Which keys you fill depends on how that remote authenticates. | Argo CD's repository list |
 
 ```bash
@@ -248,6 +248,45 @@ Two rules that matter more than the commands:
 2. **The role's password must exist in the DSN *and* in the database.** The seed
    script reads the DSN and applies the password to the role. Either half alone
    produces `password authentication failed`, which names neither.
+
+### 4.1 The JWT keypair, and why the private half must not be in the cluster
+
+`aegis-api-jwt` carries the **public** half. The service only ever verifies; it
+has no endpoint that mints a token (ADR-0004 item 4), so a private key in the
+namespace would be a credential with no user and one obvious misuse.
+
+```bash
+# Generate once, per environment. The private key stays here and is never
+# copied into a Secret, a ConfigMap, a container image or a repository.
+mkdir -p ~/.aegis && chmod 700 ~/.aegis
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 \
+  -out ~/.aegis/dev-jwt-private.pem
+openssl pkey -in ~/.aegis/dev-jwt-private.pem -pubout \
+  -out ~/.aegis/dev-jwt-public.pem
+
+kubectl -n aegis-dev create secret generic aegis-api-jwt \
+  --from-file=JWT_KEY="$HOME/.aegis/dev-jwt-public.pem" \
+  --dry-run=client -o yaml | kubectl apply -f -
+kubectl -n aegis-dev rollout restart deploy/aegis-api
+```
+
+Mint a token with the fixture binary in `aegis-api` — never with a service
+endpoint, and never commit the result:
+
+```bash
+# run from an aegis-api checkout
+JWT_ALGORITHM=RS256 JWT_ISSUER=aegis-local JWT_AUDIENCE=aegis-api \
+JWT_KEY="$(cat ~/.aegis/dev-jwt-private.pem)" \
+  cargo run --quiet --bin aegis-token-fixture -- --subject demo --ttl 900 \
+  > /tmp/aegis-token.jwt
+```
+
+The observed state on 2026-12-02 was worse than this section implies: all three
+namespaces held a public key whose private counterpart was not retained anywhere,
+so **no token could be minted at all** and every authenticated request failed
+with `401`. `/healthz` and `/readyz` are unauthenticated by contract, which is
+why the deployment looked healthy while nothing else could be called. A keypair
+is only useful if both halves are kept, and only one of them belongs in AWS.
 
 ---
 
@@ -287,7 +326,7 @@ kubectl -n argocd get pods
 
 ### 5.2 The CMP sidecar, and what it is for
 
-The overlays carry `${AWS_ACCOUNT_ID}` in their image names and four
+The overlays carry `${AWS_ACCOUNT_ID}` in their image names and five
 `*_PLACEHOLDER` tokens in the network policies. Something must substitute them
 inside the cluster without the account ID being committed.
 
@@ -460,8 +499,13 @@ kubectl get crd | grep elbv2     # ingressclassparams, targetgroupbindings
 ```
 
 **6.1.2 IMDS is unreachable from pods, so `region` and `vpcId` must be set.** The
-nodes have no launch template, so they get the default IMDSv2 hop limit of 1 and
-a pod cannot reach `169.254.169.254`. The controller exits with:
+nodes run under a launch template that sets `http_tokens = required` and
+`http_put_response_hop_limit = 1`. The hop limit is the operative value: IMDS is
+reachable from the node itself, which is one hop, and from no pod. `aws-node` runs
+with `hostNetwork`, so the CNI is unaffected.
+
+The controller is a pod, so it cannot introspect the instance metadata and exits
+with:
 
 ```
 failed to introspect vpcID from EC2Metadata or Node name ... status code: 401
@@ -469,10 +513,37 @@ failed to introspect vpcID from EC2Metadata or Node name ... status code: 401
 
 `platform/ingress/values.yaml` therefore sets `region` and `vpcId` explicitly.
 They are cluster facts: **wrong if you point this release at another cluster**,
-and marked in that file as the two values to change. The portable alternative is
-a node launch template with `http_put_response_hop_limit = 2`; it is recorded
-there rather than implemented, because the node group then stops being a plain
-managed group.
+and marked in that file as the two values to change.
+
+The alternative is `http_put_response_hop_limit = 2`, which lets the controller
+introspect IMDS and also lets every pod on the node read the node role's
+credentials. This repository takes the first side of that trade deliberately:
+the two values are cheaper than reopening the credential path.
+
+**6.1.2a A launch template that names a security group can stop the node group
+from ever becoming `ACTIVE`.** Measured, not predicted: the first version of the
+node launch template set `vpc_security_group_ids = [<network module node SG>]`.
+The node group sat in `CREATING` for 30 minutes, EKS launched three instances
+and replaced two of them, and the apply failed with:
+
+```
+NodeCreationFailure: Instances failed to join the kubernetes cluster
+```
+
+The cause is not the launch template, it is the group. `modules/network` creates
+`lab-aegis-nodes` with the description "ingress from the cluster group" and no
+ingress rules at all. Nodes in that group cannot reach the private API endpoint
+(the EKS-managed cluster group allows 443 only from itself) and never register.
+
+Two independent pieces of evidence, because "the node did not join" is a symptom:
+the three instance addresses never appeared in the API audit log as
+`system:node:...`, and the cluster group's only ingress peers are itself and the
+ALB group.
+
+The fix is to omit the field: EKS then attaches the cluster group, which is what
+a node group without a launch template already gets. Attaching the empty group
+"as well" does not help; a packet is allowed if **any** attached group allows it,
+and that group allows nothing.
 
 **6.1.3 The subnets need `kubernetes.io/role/elb`.** The controller discovers
 subnets by tag. Without it, every Ingress fails to reconcile with:
@@ -520,12 +591,87 @@ Two consequences worth knowing:
 ### 6.2 Remedies that are in the cluster but not in this repository
 
 The state bucket does not exist yet (that root, `bootstrap/`, has not been
-written), so two of the remedies above were applied by hand and are **not
-reproducible from this repository as committed**: the ALB controller CRDs
-(6.1.1) and, if you choose it, a node launch template for IMDS (6.1.2). The
-subnet tags (6.1.3) are in Terraform. Add the CRD apply to the tree before this
-lab is torn down; a hand-applied step recorded only in a document is the
-pattern that lets a rebuild fail six months later with no error naming the cause.
+written), so the ALB controller CRDs (6.1.1) were applied by hand and are **not
+reproducible from this repository as committed**. The subnet tags (6.1.3) and the
+node launch template (6.1.2) are in OpenTofu. Add the CRD apply to the tree
+before this lab is torn down; a hand-applied step recorded only in a document is
+the pattern that lets a rebuild fail six months later with no error naming the
+cause.
+
+---
+
+### 6.3 Turning on NetworkPolicy enforcement, and the two things that break
+
+A NetworkPolicy object proves nothing on its own. For weeks this cluster had a
+`default-deny-all` in every environment namespace and enforced none of it,
+because the VPC CNI shipped with `--enable-network-policy=false` and no policy
+agent existed. `dev -> staging:50051` stayed reachable the whole time.
+
+Enforcement is a property of the dataplane, so it is set in OpenTofu, on the
+add-on that owns the dataplane:
+
+```hcl
+resource "aws_eks_addon" "vpc_cni" {
+  cluster_name  = aws_eks_cluster.this.name
+  addon_name    = "vpc-cni"
+  addon_version = var.vpc_cni_addon_version        # pinned to the running build
+
+  configuration_values = jsonencode({
+    enableNetworkPolicy = "true"
+  })
+
+  resolve_conflicts_on_create = "OVERWRITE"
+  resolve_conflicts_on_update = "OVERWRITE"
+}
+```
+
+`resolve_conflicts_on_create = OVERWRITE` is what makes this an adoption rather
+than a no-op: the `aws-node` DaemonSet already exists, and `PRESERVE` would keep
+the self-managed pod spec, including `--enable-network-policy=false`, while
+reporting the add-on active. Healthy and enforcing nothing is the worst state to
+debug.
+
+**6.3.1 Adopt the add-on after the node group is `ACTIVE`, not in the same
+apply.** The first attempt did both at once and ended after thirty-three minutes
+with `NodeCreationFailure`, not an add-on error: there were no nodes to run the
+agent on, so the enforcement half was never exercised. Bundling two changes also
+made the failure unattributable — it was the launch template's security group
+(§6.1.2a), and the add-on had nothing to do with it. One change per apply is the
+only way the error message names the change.
+
+**6.3.2 Every allowed path that is missing an allow starts failing, and the
+symptom is not a policy error.** The two that matter here:
+
+- **The ALB had no ingress allow.** Default-deny denies ingress, and the only
+  ingress rule was api -> shipment on 50051. `base/network/40-allow-alb-ingress.yaml`
+  admits the public-subnet supernet on 8080 to `aegis-api`. Without it, the ALB's
+  targets go unhealthy and the failure looks like a load balancer fault.
+- **The api -> shipment rule needs the `ipBlock` as well as the pod selector.**
+  The CNI evaluates egress before the service DNAT, so the destination is the
+  ClusterIP (172.20.0.0/16), not the shipment pod. A podSelector-only rule is a
+  valid policy that drops every call.
+
+The verification is a packet, not a policy listing:
+
+```bash
+./tools/verify-network-policy.sh
+```
+
+It creates one probe pod in `aegis-dev`, proves the targets are listening
+**before** it probes them, then reports which denial the dataplane produced. The
+distinction matters, because "the connection failed" is what a missing server
+looks like too:
+
+- The listener is proved first: a `staging` `aegis-api` pod is `Ready` only when
+  its `/readyz` gRPC call to `aegis-shipment:50051` succeeds, so a Ready target
+  is a live listener rather than an assumption.
+- The probe then connects from `aegis-dev` and reports `open`, `blocked` (no
+  reply) or `refused` (RST).
+
+Measured on this cluster, a denied TCP connection comes back as **RST**, so
+`refused` is the normal denial here and insisting on a timeout would have
+reported a working policy as broken. Both are accepted as denial; `open` is the
+only failure.
 
 ---
 
@@ -754,17 +900,17 @@ script rather than observed from a run.
 ## 10. Checks to quote in the handoff
 
 ```bash
-ruby tools/verify-overlays.rb          # the AEGIS-058 policy rules
 ./tools/verify-argocd.sh               # the Argo CD values and the ApplicationSet
+./tools/verify-cloud-readiness.sh      # repository shape and cluster-readiness rules
+./tools/verify-network-cidr.sh         # CIDR placeholders in the overlays
+./tools/verify-network-policy.sh       # enforcement, by packet
 kubectl -n argocd get applications     # the actual reconcile state
 ```
 
-Measured on 2026-12-02 against the live cluster:
+Measured on 2026-12-03 against the live cluster, after the node group was
+replaced and the add-on adopted:
 
 ```
-$ ruby tools/verify-overlays.rb
-RESULT: PASS                                   (exit 0)
-
 $ ./tools/verify-argocd.sh
 RESULT: PASS (install values)
 RESULT: PASS (ApplicationSet template)         (exit 0)
@@ -774,25 +920,112 @@ RESULT: PASS (0 errors, 0 warning(s))          (exit 0)
 
 $ ./tools/verify-network-cidr.sh
 RESULT: PASS (0 errors, 0 warning(s))          (exit 0)
+
+$ ./tools/verify-network-policy.sh
+0. the targets must be listening before a denial means anything
+  ok   aegis-staging/aegis-shipment:50051 has a ready endpoint (10.0.12.211)
+  ok   aegis-staging/aegis-api:8080 has a ready endpoint (10.0.12.152)
+  ok   aegis-staging/aegis-api has 2 Ready replica(s): its /readyz call to shipment:50051 is working
+1. a probe pod can start in aegis-dev
+  ok   probe aegis-netprobe is Ready
+2. cross-environment traffic must be DENIED
+  ok   aegis-dev -> aegis-staging/aegis-shipment:50051 denied (RST, refused)
+  ok   aegis-dev -> aegis-staging/aegis-api:8080 denied (RST, refused)
+3. the data plane must still be OPEN
+  ok   aegis-dev -> aegis-data/postgres:5432 open
+  ok   aegis-dev -> aegis-data/nats:4222 open
+4. DNS resolution must still work
+  ok   cluster DNS resolves a service name from aegis-dev
+all network-policy checks passed                 (exit 0)
+
+$ kubectl -n argocd get applications
+NAME            SYNC     HEALTH
+dev             Synced   Healthy
+platform-data   Synced   Healthy
+prod-sim        Synced   Healthy
+staging         Synced   Healthy
 ```
 
-`kubectl -n argocd get applications` does **not** come back clean, and §11 says
-why. A guide that quotes four greens and omits that is the kind of document this
-project exists to avoid.
+The end-to-end path was measured the same day, through the ALB, with a token
+minted from the retained private key:
+
+```
+PASS  healthz (HTTP 200)
+PASS  readyz (HTTP 200)
+PASS  create shipment (HTTP 201)
+PASS  replay returns the original (200, not 201) (HTTP 200)
+PASS  legal transition (HTTP 200)
+PASS  legal transition to delivered (HTTP 200)
+PASS  illegal transition is refused (HTTP 409)
+PASS  events returned 3 event(s)
+all 8 steps passed against aegis-dev (aegis-dev.aegis.invalid)
+```
+
+Two facts behind those greens are worth stating, because the numbers alone
+overstate the state:
+
+- `staging` and `prod-sim` still hold a **public key with no retained private
+  half**, so no authenticated call can be made against them. Only `dev` was
+  re-keyed. That is a real gap, not a cosmetic one; it is in §11.
+- `ruby tools/verify-overlays.rb` is still the only checker for the overlay
+  policy rules, and it is the last Ruby in a repository whose tooling decision
+  is Go (D-109). It passes; it is not quoted above because a command that needs
+  an interpreter the project has retired is not a check a reader should copy.
+  Its replacement is tracked as `AEGIS-021`.
+
+### 10.1 The sequence to capture
+
+Six commands, in order. Each one is a screenshot that shows something the
+previous one cannot.
+
+```bash
+export AWS_PROFILE=aegis AWS_REGION=ap-southeast-2
+
+# One reason to be on this cluster: the context name, not a retyped endpoint.
+kubectl config current-context
+
+# The two unauthenticated contracts, through the real load balancer.
+ALB=$(kubectl -n aegis-dev get ingress aegis-api \
+        -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+HOST=$(kubectl -n aegis-dev get ingress aegis-api \
+        -o jsonpath='{.spec.rules[0].host}')
+curl -s -o /dev/null -w 'healthz %{http_code}\n' -H "Host: ${HOST}" "http://${ALB}/healthz"
+curl -s -o /dev/null -w 'readyz  %{http_code}\n' -H "Host: ${HOST}" "http://${ALB}/readyz"
+
+# The end-to-end path: create, replay, legal transitions, an illegal one
+# refused by the domain, and the event timeline. Needs the private key from 4.1.
+AEGIS_TOKEN="$(JWT_ALGORITHM=RS256 JWT_ISSUER=aegis-local JWT_AUDIENCE=aegis-api \
+  JWT_KEY="$(cat ~/.aegis/dev-jwt-private.pem)" \
+  cargo run --quiet --bin aegis-token-fixture -- --subject demo --ttl 900)" \
+  ./scripts/smoke-test.sh aegis-dev
+
+# Enforcement, proved by packets rather than by a listing.
+./tools/verify-network-policy.sh
+```
+
+The last command needs the `aegis-api` checkout on `PATH`'s working directory
+because the fixture binary lives there; it prints one token and exits. Do not
+write the token to a file in the repository, and do not paste it into an issue.
 
 ---
 
 ## 11. Known gaps on the reference deployment
 
-Every row was observed on the live cluster on 2026-12-02, not predicted.
+Every row was observed on the live cluster. The first four were re-measured on
+2026-12-03, after the node group was replaced and NetworkPolicy enforcement was
+switched on; the rest were measured on 2026-12-02 and have not changed.
 
 | Observed | Detail |
 | --- | --- |
-| `prod-sim` is `Unknown / Degraded` | Three `aegis-api` pods and two `aegis-shipment` pods are `0/1`; the shipment pods have 14–16 restarts (`CrashLoopBackOff`). It has never been synced, so it has no working revision to report. |
+| `staging` and `prod-sim` cannot authenticate | Both namespaces hold an RSA **public** key in `aegis-api-jwt` whose private counterpart was not retained. No token can be minted for them, so every authenticated request returns `401` while `/healthz` and `/readyz` stay green. Only `aegis-dev` was re-keyed. The fix is §4.1, once per environment. |
 | Argo CD pods are `BestEffort` — **the release is not running this file** | The live pods carry no requests or limits at all. `argocd/bootstrap/values.yaml` is correct: `helm template` with it renders requests and limits on all five containers (192Mi on the controller, 128Mi on repo-server and server, 64Mi on redis and the ApplicationSet controller). So the cause is that the installed revision was produced from a different values set and the four failed upgrades never replaced it. Until `helm upgrade` succeeds with this file, those pods violate the repository's requests-and-limits rule. |
 | The Helm release is `failed` | Revision 8: ServerSideApply conflict on the two Argo CD `NetworkPolicy` objects. Three earlier revisions failed on the `redis-secret-init` hook timeout. |
 | No `metrics-server` | `kubectl top nodes` and `kubectl top pods` both return `error: Metrics API not available`. There is no resource-usage measurement on this cluster (see `docs/ARCHITECTURE_SHOWCASE.md` §5). |
 | One ALB, for `dev` only | Only `aegis-dev` has an Ingress. `staging` and `prod-sim` have none, so the "three separate ALBs" risk in the cost model is currently a risk, not a cost. |
+| `modules/network` exports a node security group with **no ingress rules** | `lab-aegis-nodes` exists, is documented as "ingress from the cluster group", and admits nothing. Attaching it to a launch template makes the node group unjoinable; the first attempt failed exactly that way. Nodes currently reach the private API endpoint through the EKS-managed cluster group, which is what EKS attaches when a template names no group. The empty group is an unfixed defect: see §6.1.2a. |
+| `staging` shipment pods carry 4–6 restarts | Each restart is a `28P01 password authentication failed` from before the database was reseeded on 2026-12-03. The pods are `1/1` and have not restarted since. The restarts are history, not a current failure, and they are left visible rather than deleted so the recovery is auditable. |
+| `tools/verify-overlays.rb` and `tools/sum-cpu-requests.py` remain | Both work, both violate D-109 (Go tooling, no interpreters). `verify-overlays.rb` is the only checker for the overlay policy rules, so removing it without a replacement would lose coverage. Tracked as `AEGIS-021`. |
+| The smoke test and the domain disagree about validation | `aegis-api` accepts any non-empty origin/destination up to 64 characters; the domain requires 1–8 characters of `A-Z` or `0-9`, and requires a `reference` of 4–64 characters. A request that passes the API's local check therefore fails at the domain with a generic `400 bad_request` that names no field. The script now sends contract-valid values and a `reference`; the API-side validation gap is unchanged and belongs in `aegis-api`. |
 
 ---
 

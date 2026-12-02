@@ -13,19 +13,28 @@
 # `--enable-network-policy=false` and no policy agent, so iptables never saw a
 # single rule. The only honest test is a packet.
 #
-# ## How "blocked" is distinguished from "nothing listening"
+# ## How "denied" is distinguished from "nothing listening"
 #
-# A refused connection and a dropped packet look identical if the only assertion
-# is "it failed". They are different facts:
+# The naive version of this test asserts that the connection fails. That proves
+# nothing: a refused connection and a dropped packet both "fail", and a missing
+# server produces the same message as a correct policy.
 #
-#   open      exit 0      the connection completed
-#   refused   exit 1      RST came back - the host is reachable, no listener
-#   blocked   exit 124    timeout(1) killed it - no reply at all, a DROP
+# The distinction used here is in two parts:
 #
-# So each check names its expected state, and `blocked` means 124 specifically.
-# The cross-namespace target is verified to be listening first, from its own
-# namespace, which is what makes a later timeout a policy drop rather than a
-# missing server.
+#   1. The listener is proved FIRST, independently of the probe. A staging
+#      `aegis-api` pod is Ready only when its `/readyz` gRPC call to
+#      `aegis-shipment:50051` succeeds (src/routes.rs in aegis-api), so a Ready
+#      target is a live listener, not an assumption. Its own 8080 is proved by
+#      the kubelet's readiness probe.
+#   2. The probe then connects from the source namespace, and the result is one
+#      of: open (a policy gap), blocked (timeout), or refused (RST).
+#
+# Measured on this cluster: the VPC CNI policy agent rejects a denied TCP
+# connection with RST rather than a silent drop, so `refused` is the NORMAL
+# denial on this dataplane, not evidence of a missing server. The script reports
+# which of the two it saw rather than collapsing them, because a silent drop and
+# an active refusal are different behaviours and a reader should know which one
+# the policy is producing.
 #
 # ## Why a probe pod rather than exec into a service pod
 #
@@ -99,11 +108,43 @@ require_context() {
 
 start_probe() {
   kubectl -n "${SOURCE_NS}" delete pod "${PROBE}" --ignore-not-found >/dev/null 2>&1 || true
+
+  # The environment namespaces enforce Pod Security `restricted`. A bare
+  # `kubectl run` is rejected there with four violations, and the script used to
+  # fail at the first check for a reason that had nothing to do with policy:
+  #
+  #   violates PodSecurity "restricted:latest": allowPrivilegeEscalation != false,
+  #   unrestricted capabilities, runAsNonRoot != true, seccompProfile
+  #
+  # Exempting the namespace would have been the wrong fix: the probe needs no
+  # privilege at all. It opens a TCP socket with bash's /dev/tcp and reads
+  # nothing. Declaring that explicitly is both what the standard requires and an
+  # accurate description of the container.
   kubectl -n "${SOURCE_NS}" run "${PROBE}" \
     --image="${PROBE_IMAGE}" \
     --restart=Never \
     --labels='app.kubernetes.io/name=aegis-netprobe,app.kubernetes.io/part-of=aegis' \
-    --command -- sleep 900 >/dev/null
+    --overrides='{
+      "spec": {
+        "securityContext": {
+          "runAsNonRoot": true,
+          "runAsUser": 65534,
+          "seccompProfile": {"type": "RuntimeDefault"}
+        },
+        "containers": [{
+          "name": "aegis-netprobe",
+          "image": "'"${PROBE_IMAGE}"'",
+          "command": ["sleep", "900"],
+          "securityContext": {
+            "allowPrivilegeEscalation": false,
+            "capabilities": {"drop": ["ALL"]},
+            "runAsNonRoot": true,
+            "runAsUser": 65534,
+            "seccompProfile": {"type": "RuntimeDefault"}
+          }
+        }]
+      }
+    }' >/dev/null
 
   # A pod that never schedules makes every check below report `blocked` for the
   # wrong reason, so this wait is load-bearing, not politeness.
@@ -117,7 +158,7 @@ start_probe() {
 main() {
   require_context
 
-  section "0. the targets must be listening before a timeout means anything"
+  section "0. the targets must be listening before a denial means anything"
   for target in "${BLOCKED_TARGETS[@]}"; do
     IFS=: read -r ns svc port <<<"${target}"
     endpoints="$(kubectl -n "${ns}" get endpoints "${svc}" \
@@ -125,23 +166,36 @@ main() {
     if [ -n "${endpoints}" ]; then
       ok "${ns}/${svc}:${port} has a ready endpoint (${endpoints%% *})"
     else
-      fail "${ns}/${svc} has no ready endpoint, so 'blocked' below would prove nothing"
+      fail "${ns}/${svc} has no ready endpoint, so a denial below would prove nothing"
     fi
   done
+  # The strongest listener proof available without a shell in the target: the
+  # staging API is Ready only if its /readyz gRPC call to shipment:50051
+  # succeeded, and the kubelet's probe of the API's own 8080 succeeded.
+  ready_api="$(kubectl -n aegis-staging get deploy aegis-api \
+    -o jsonpath='{.status.readyReplicas}' 2>/dev/null || true)"
+  if [ "${ready_api:-0}" -ge 1 ] 2>/dev/null; then
+    ok "aegis-staging/aegis-api has ${ready_api} Ready replica(s): its /readyz call to shipment:50051 is working"
+  else
+    fail "aegis-staging/aegis-api has no Ready replica, so 50051 is unproven and a denial below would prove nothing"
+  fi
 
   section "1. a probe pod can start in ${SOURCE_NS}"
   start_probe
   ok "probe ${PROBE} is Ready"
 
-  section "2. cross-environment traffic must be DROPPED"
+  section "2. cross-environment traffic must be DENIED"
   for target in "${BLOCKED_TARGETS[@]}"; do
     IFS=: read -r ns svc port <<<"${target}"
     state="$(connect_state "${SOURCE_NS}" "${svc}.${ns}.svc.cluster.local" "${port}")"
-    if [ "${state}" = "blocked" ]; then
-      ok "${SOURCE_NS} -> ${ns}/${svc}:${port} blocked (timeout, not refused)"
-    else
-      fail "${SOURCE_NS} -> ${ns}/${svc}:${port} is ${state}, expected blocked"
-    fi
+    # Both denial behaviours are accepted; `open` is the only failure. See the
+    # header: this dataplane refuses with RST, so insisting on a timeout would
+    # report a working policy as broken.
+    case "${state}" in
+      blocked) ok "${SOURCE_NS} -> ${ns}/${svc}:${port} denied (no reply, dropped)" ;;
+      refused) ok "${SOURCE_NS} -> ${ns}/${svc}:${port} denied (RST, refused)" ;;
+      *)       fail "${SOURCE_NS} -> ${ns}/${svc}:${port} is ${state}, expected denied" ;;
+    esac
   done
 
   section "3. the data plane must still be OPEN"

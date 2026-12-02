@@ -1,8 +1,9 @@
 # Architecture showcase
 
-**Status:** `Verified` for the diagram, the cost table and the resource findings
-(all reconciled against the live cluster or the account on 2026-12-02).
-`Draft` for anything labelled as an estimate.
+**Status:** `Verified` for the diagram, the cost table, the resource findings and
+the network-policy behaviour (all reconciled against the live cluster or the
+account on 2026-12-02 and 2026-12-03). `Draft` for anything labelled as an
+estimate.
 **Next action:** when `metrics-server` is installed, replace §5 with numbers.
 
 What this document is for: one readable account of what actually runs, what it
@@ -95,17 +96,22 @@ Notes on the diagram, because a picture compresses away the parts that matter:
 | Fact | Value | Source |
 | --- | --- | --- |
 | Kubernetes version | `1.34` | `aws eks describe-cluster` |
-| Node group AMI type | `AL2023_ARM_64_STANDARD` | `aws eks describe-nodegroup` |
+| Node group | `lab-aegis-default-d3525a32c955710a4bf9ac76e5`, `ACTIVE` | `aws eks describe-nodegroup` |
+| Node group AMI type | `AL2023_ARM_64_STANDARD` | same |
 | Node capacity type | `SPOT` | same |
 | Node scaling | min 1, desired 3, max 4 | same |
 | Node disk | 20 GiB gp3 each | same |
+| Launch template | `lab-aegis-nodes-7a70cfdd90c87d33be817474bc` | same |
+| Instance metadata | `HttpTokens=required`, hop limit `1`, endpoint `enabled` | `aws ec2 describe-instances` on all three |
+| Instance security groups | the EKS cluster group only (`sg-03837fa5a3c939e81`) | same |
+| NetworkPolicy enforcement | `vpc-cni` add-on `v1.22.4-eksbuild.14`, `enableNetworkPolicy=true` | `aws eks describe-addon` |
 | Pods allocatable per node | **11** | `kubectl get nodes -o wide` |
-| Pods running, all namespaces | **31** of 33 slots | `kubectl get pods -A` |
+| Pods running, all namespaces | **28** of 33 slots | `kubectl get pods -A` |
 | Authentication mode | `API_AND_CONFIG_MAP` | `aws eks describe-cluster` |
 
 ```
 $ kubectl get pods -A --no-headers | awk '{c[$1]++} END {for(n in c) print n, c[n]}'
-aegis-data 2   aegis-dev 3   aegis-prod-sim 5   aegis-staging 4
+aegis-data 2   aegis-dev 2   aegis-prod-sim 3   aegis-staging 4
 argocd 5       kube-system 12
 ```
 
@@ -263,13 +269,20 @@ without `max_size = 4` absorbing it, and that is why the ceiling is four.
 ### 3.3 ALB `target-type: ip` and `group.name`
 
 **Why `ip`.** With `instance` targets the ALB forwards to the node's NodePort and
-the connection to the pod arrives from the node's own address. The pod's
-NetworkPolicy then evaluates that address, and the default-deny in each
-environment namespace does not admit port 8080 from the node CIDR — so the policy
-would have to be widened to make the load balancer work. With `ip` targets the
-ALB registers the pod's address directly, the source the policy sees is still the
-client's, and the Service can stay `ClusterIP`: no `NodePort`, no second exposure
-object.
+the connection to the pod arrives from the node's private address. With `ip`
+targets the ALB opens a connection directly to the pod's address. An ALB is a
+reverse proxy either way, so the layer-4 source is the **load balancer's** ENI,
+not the client's; the client address travels in `X-Forwarded-For`.
+
+What `ip` changes is where those source addresses live, and that is what matters
+to a policy. For `instance` targets they are node addresses inside the private
+subnets; for `ip` targets they are ALB addresses inside the **public** subnets.
+`base/network/40-allow-alb-ingress.yaml` admits the public-subnet supernet on
+8080 and nothing else, so the rule is narrower than the node CIDR would have been
+and the Service can stay `ClusterIP`: no `NodePort`, no second exposure object.
+
+This was not theoretical for long. The first time enforcement was switched on
+there was no such rule, because the policies had never been enforced; see 3.10.
 
 The cost of `ip` is a hidden dependency: it needs a CNI that gives pods
 VPC-routable addresses. The VPC CNI does. A bridged or tunnel-mode CNI does not,
@@ -467,6 +480,75 @@ Upside: it reads like a workaround and is in fact the correct model. A role that
 is allowed to read a table should be granted that table; membership is about
 acting as another identity, not about acquiring rights.
 
+### 3.10 A NetworkPolicy that nothing enforced is documentation
+
+Every environment namespace carried a `default-deny-all` and a set of narrow
+allows. They were listed by `kubectl get networkpolicy`, rendered by Argo CD,
+and enforced by **nothing**: the cluster's VPC CNI ran with
+`--enable-network-policy=false` and no policy agent existed. The CNI was
+self-managed by the EKS bootstrap, not an add-on, so nothing in OpenTofu said
+what its configuration was.
+
+The measurement that mattered was a packet, not a listing:
+
+```
+aegis-dev -> aegis-staging:50051     open        (it should have been dropped)
+aegis-dev -> aegis-dev pod:9999      refused     (nothing listening)
+```
+
+Two connections, two different meanings. A refused connection proves the host
+answered; an open one proves the isolation claim was false for as long as it had
+been written down.
+
+The fix is one add-on, but two things had to be true before it was safe:
+
+1. **The ALB needed an ingress allow.** Default-deny denies ingress, and the
+   only ingress rule in the environment namespaces was api -> shipment on 50051.
+   Switching enforcement on without `40-allow-alb-ingress.yaml` would have taken
+   the only external entry point offline, and the symptom — unhealthy ALB targets
+   — points at the load balancer, not at a missing rule.
+2. **The api -> shipment policy needed its `ipBlock` as well as its pod
+   selector.** The CNI evaluates egress before the service DNAT, so the
+   destination it sees is the ClusterIP. A podSelector-only rule is valid and
+   drops everything. That constraint was already encoded; it is the reason the
+   policies have two peers where a reader expects one.
+
+Adopting the add-on also put the CNI's version under review. It is pinned to the
+build that was already running, so the change is one variable — policy on — and
+not two.
+
+`tools/verify-network-policy.sh` is the repeatable form of the packet test. It
+refuses to run against a context that is not `lab-aegis`, because a green result
+against the wrong cluster is worse than no result.
+
+### 3.11 A launch template can make a node group unjoinable
+
+Codifying IMDSv2 meant adding a launch template, and the first version set its
+security group to the one `modules/network` exports for nodes. That group exists,
+is named `lab-aegis-nodes`, and its description says "ingress from the cluster
+group" — but **no ingress rule is ever created for it**.
+
+The node group then sat in `CREATING` for thirty minutes. EKS launched three
+instances, terminated and replaced two of them, and the apply ended with:
+
+```
+NodeCreationFailure: Instances failed to join the kubernetes cluster
+```
+
+Why the group is load-bearing: the API endpoint is private as well as public, and
+the public side is restricted to one operator address. A node therefore reaches
+the API through the VPC ENIs, which carry the EKS-managed cluster security group.
+That group admits 443 from itself and from the ALB group, nothing else. A node in
+a different group cannot connect, so it never registers. The audit log confirms
+it: the three private addresses never appear as `system:node:...` principals.
+
+The fix was to remove the field, not to add a rule. EKS attaches the cluster
+group when the template names none, which is exactly what a node group without a
+template already gets — the configuration under which the cluster had been
+serving all day. The empty node group is a real defect in `modules/network`; it
+is recorded in `docs/DEPLOYMENT_EKS.md` §6.1.2a rather than fixed in the same
+change, because a failure caused by two edits cannot be attributed to either.
+
 ---
 
 ## 4. Measured latency
@@ -583,6 +665,9 @@ plausible numbers.
 | Durability of the database | `emptyDir`. A pod restart loses every row and the schema, by design, and `scripts/seed-env.sh` rebuilds it |
 | GitOps genuinely from GitHub | The controller fetches an unauthenticated in-cluster snapshot (`argocd/lab/`), which exists because the repository is local-only |
 | Image immutability at admission | No Kyverno, no digest enforcement at the API server |
+| NetworkPolicy beyond TCP | The packet test covers TCP connects between namespaces, to the data plane, and to DNS. UDP, ICMP, host-network pods and node-to-pod traffic are not exercised |
+| IMDSv2 against a real SSRF | `HttpTokens=required` and hop limit 1 are read back from the instance, which proves the setting. No application in this stack was made to attempt IMDS access, so the *effect* is asserted from the documented semantics rather than demonstrated |
+| The authenticated path in `staging` and `prod-sim` | Both hold a public key with no retained private half, so no token can be minted for them. Only `dev` was proven end to end |
 
 The last two are the ones to fix first if this becomes more than a lab: a
 snapshot server with no authentication and an unenforced digest rule are both

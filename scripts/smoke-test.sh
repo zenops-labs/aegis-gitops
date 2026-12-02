@@ -171,11 +171,29 @@ check 'readyz'  200 "$(request GET /readyz)"
 # ----------------------------------------------------------------- 3. create
 RUN_KEY="smoke-$(date +%s)-$$"
 readonly RUN_KEY
-readonly ORIGIN="smoke-origin-$$"
-readonly DESTINATION="smoke-destination-$$"
+readonly ORIGIN="LHR1"
+readonly DESTINATION="NYC1"
+# 400, not 422, was the first result here, and the reason is worth recording: the
+# domain service rejects a site code that is not 1 to 8 characters of A-Z or 0-9,
+# while this service's own `validate_place` only checks that the field is
+# non-empty and at most 64 characters. A lowercase `smoke-origin-$$` therefore
+# passes the API's local check, fails at the domain, and arrives as
+# `bad_request` with no field name. Fixed values from the contract fixtures are
+# used instead: places need to be valid, not unique.
+#
+# `reference` is not optional. The domain service owns the rule (4 to 64
+# characters of A-Z, a-z, 0-9 or '-'), and an empty or missing value is rejected
+# there with 422 rather than at this boundary. Omitting it made every create fail
+# with 422 the first time this script was run against a cluster where the
+# database was actually reachable and authentication succeeded.
+#
+# It is derived from RUN_KEY so the replay sends the identical value: a different
+# reference under the same Idempotency-Key is a different request, and the replay
+# step would then be testing the wrong thing.
+readonly REFERENCE="${RUN_KEY}"
 log "creating a shipment with Idempotency-Key ${RUN_KEY}"
 created="$(request_body POST /v1/shipments \
-  "{\"origin\":\"${ORIGIN}\",\"destination\":\"${DESTINATION}\"}" "${RUN_KEY}")"
+  "{\"reference\":\"${REFERENCE}\",\"origin\":\"${ORIGIN}\",\"destination\":\"${DESTINATION}\"}" "${RUN_KEY}")"
 check 'create shipment' 201 "$(code_of "${created}")"
 SHIPMENT_ID="$(id_of "$(body_of "${created}")")"
 if [ -n "${SHIPMENT_ID}" ]; then
@@ -188,7 +206,7 @@ fi
 if [ -n "${SHIPMENT_ID}" ]; then
   log 'replaying the same request with the same Idempotency-Key'
   replayed="$(request_body POST /v1/shipments \
-    "{\"origin\":\"${ORIGIN}\",\"destination\":\"${DESTINATION}\"}" "${RUN_KEY}")"
+    "{\"reference\":\"${REFERENCE}\",\"origin\":\"${ORIGIN}\",\"destination\":\"${DESTINATION}\"}" "${RUN_KEY}")"
   # 200, not 201: see the header comment.
   check 'replay returns the original (200, not 201)' 200 "$(code_of "${replayed}")"
   replayed_id="$(id_of "$(body_of "${replayed}")")"
