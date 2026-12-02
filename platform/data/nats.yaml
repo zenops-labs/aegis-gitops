@@ -1,0 +1,129 @@
+# The event broker, as declarative state for the first time.
+#
+# Until now NATS existed ONLY as a hand-applied Deployment on the k3d lab: no
+# file in this repository created it, and `kubectl get deploy nats` on a fresh
+# EKS cluster returns nothing. `aegis-shipment` connects to
+# nats://nats.aegis-data.svc.cluster.local:4222 at startup, so every replica
+# crash-looped on
+#
+#   failed to lookup address information: Name or service not known
+#
+# which reads as a DNS problem and is actually a missing dependency. That is the
+# same class of defect as the missing `platform/data` Application: a service
+# that only exists because a human remembered.
+#
+# No persistence and no JetStream. The outbox pattern in the shipment schema is
+# what survives a broker restart - events are written to `outbox` in the same
+# transaction as the state change, and republished from there - so the broker is
+# deliberately ephemeral. Adding JetStream would make this a second durable
+# store with its own backup and restore obligations, for a lab whose database is
+# already an emptyDir.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nats
+  labels:
+    app.kubernetes.io/name: nats
+    app.kubernetes.io/component: broker
+spec:
+  # One replica, not three. Three brokers without clustering is three
+  # independent brokers that silently disagree, which is worse than one. A
+  # clustered JetStream would be the right shape for real durability and is
+  # out of scope here for the reason above.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nats
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: nats
+        app.kubernetes.io/component: broker
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        # 65532 is `nobody` in alpine, which the nats image ships.
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: nats
+          # Digest, not a tag. Read 2026-12-02 with
+          # `docker buildx imagetools inspect nats:2.11-alpine`.
+          image: nats:2.11-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00
+          args:
+            # A write directory under /tmp, because the root filesystem is
+            # read-only below. NATS needs somewhere for its lock file; with no
+            # JetStream there is no message store to protect.
+            - --addr=0.0.0.0
+            - --port=4222
+            - --http_port=8222
+            - --store_dir=/tmp/nats
+          ports:
+            - name: client
+              containerPort: 4222
+              protocol: TCP
+            - name: monitor
+              containerPort: 8222
+              protocol: TCP
+          # Readiness on the monitoring endpoint, which reports whether this
+          # process is serving. Liveness on a plain TCP check of the client
+          # port: if the monitoring server wedges, a restart is the wrong
+          # answer and the readiness probe already removes the pod from the
+          # Service.
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: monitor
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: client
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: store
+              mountPath: /tmp/nats
+      volumes:
+        - name: store
+          emptyDir:
+            sizeLimit: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nats
+  labels:
+    app.kubernetes.io/name: nats
+    app.kubernetes.io/component: broker
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: nats
+  ports:
+    - name: client
+      port: 4222
+      targetPort: client
+      protocol: TCP
+    - name: monitor
+      port: 8222
+      targetPort: monitor
+      protocol: TCP

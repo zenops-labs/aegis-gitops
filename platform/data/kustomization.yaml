@@ -41,3 +41,4 @@ resources:
   - namespace.yaml
   - postgres.yaml
   - networkpolicy.yaml
+  - nats.yaml

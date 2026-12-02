@@ -318,7 +318,17 @@ end
     chk(!live.key?("exec") && !live.key?("httpGet"),
         "data: #{c['name']} liveness depends on the database answering", box)
     chk(live.key?("tcpSocket"), "data: #{c['name']} liveness is not a TCP check", box)
-    chk((c["readinessProbe"] || {}).key?("exec"), "data: #{c['name']} readiness does not check the database", box)
+    # Only for the database. A broker's readiness is "is the port serving", not
+    # "can I query Postgres" - an exec probe against a broker would need a psql
+    # client it does not ship. The rule this enforces is about a workload whose
+    # DEPENDENCY and PROCESS are the same thing, which is true of Postgres and
+    # of nothing else here.
+    if d.dig("metadata","labels","app.kubernetes.io/name") == "postgresql"
+      chk((c["readinessProbe"] || {}).key?("exec"), "data: #{c['name']} readiness does not check the database", box)
+    else
+      chk((c["readinessProbe"] || {}).key?("httpGet") || (c["readinessProbe"] || {}).key?("tcpSocket"),
+          "data: #{c['name']} has no readiness probe", box)
+    end
     chk((c["resources"] || {})["requests"].is_a?(Hash) && (c["resources"] || {})["limits"].is_a?(Hash),
         "data: #{c['name']} missing requests or limits", box)
     sc = c["securityContext"] || {}
@@ -335,7 +345,15 @@ end
 end
 
 # The credential is a Secret reference and never a value.
-postgres = data_objs.find { |o| o["kind"] == "Deployment" }
+#
+# Selected by LABEL, not "the first Deployment". `platform/data` now holds two
+# Deployments - PostgreSQL and the NATS broker - and `.find` returned whichever
+# came first in the render order, so every check below silently tested the
+# broker against the database's rules. A check that inspects the wrong object is
+# worse than no check: it reports PASS for something nobody verified.
+postgres = data_objs.find do |o|
+  o["kind"] == "Deployment" && o.dig("metadata","labels","app.kubernetes.io/name") == "postgresql"
+end
 if postgres
   refs = (postgres.dig("spec","template","spec","containers") || []).flat_map { |c| c["envFrom"] || [] }
   chk(refs.any? { |r| r.dig("secretRef","name") == "aegis-pg" }, "data: aegis-pg Secret not referenced", box)
