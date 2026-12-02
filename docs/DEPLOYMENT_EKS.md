@@ -504,6 +504,26 @@ nodes run under a launch template that sets `http_tokens = required` and
 reachable from the node itself, which is one hop, and from no pod. `aws-node` runs
 with `hostNetwork`, so the CNI is unaffected.
 
+**Codified, not inherited.** Until 2026-12-03 the node group had no launch
+template, so the posture above was EKS's default: correct, but a default this
+repository did not decide and could not see change in a diff. It is now
+`aws_launch_template.nodes` in `modules/cluster` of `aegis-infrastructure`
+(commit `47ef733`, local, not yet pushed), with `http_endpoint = enabled`,
+`http_tokens = required`, `http_put_response_hop_limit = 1`, and the node group
+attached with `launch_template.version = latest_version`. A change to the
+template is then a node-group update that EKS rolls, visible in the plan.
+
+Verified on `lab-aegis`, 2026-12-03:
+
+| Check | Command | Result |
+| --- | --- | --- |
+| Instance metadata, all three nodes | `aws ec2 describe-instances` filtered on `tag:eks:cluster-name` | `HttpTokens=required`, hop limit `1`, endpoint `enabled` |
+| Node group uses the template | `aws eks describe-nodegroup` | `launchTemplate` present, version `2`, status `ACTIVE`, no health issues |
+| No drift from the configuration | `tofu plan -detailed-exitcode` in `envs/lab` | exit `0`, "No changes" |
+
+The `lt-` template ID is not reproduced here: it is per-account state, and the
+plan above is the proof that matters.
+
 The controller is a pod, so it cannot introspect the instance metadata and exits
 with:
 
@@ -638,6 +658,30 @@ agent on, so the enforcement half was never exercised. Bundling two changes also
 made the failure unattributable — it was the launch template's security group
 (§6.1.2a), and the add-on had nothing to do with it. One change per apply is the
 only way the error message names the change.
+
+**What "enforcing" looks like on this cluster, measured.** The enforcement agent
+is not a separate DaemonSet and is not named `aws-network-policy-agent`. It is the
+`aws-eks-nodeagent` container inside the `aws-node` DaemonSet, running the
+`aws-network-policy-agent:v1.4.0-eksbuild.4` image with
+`--enable-network-policy=true`. The add-on is `vpc-cni` `v1.22.4-eksbuild.14`
+with `enableNetworkPolicy: "true"`. A check that only looks for the add-on is not
+enough: the container and its flag are the things that program the dataplane.
+
+The denial is an active refusal, not a silent drop. `./tools/verify-network-policy.sh`
+on 2026-12-03 returned:
+
+| Source to target | Expected | Observed |
+| --- | --- | --- |
+| `aegis-dev` to `aegis-staging/aegis-shipment:50051` | denied | denied, RST (refused) |
+| `aegis-dev` to `aegis-staging/aegis-api:8080` | denied | denied, RST (refused) |
+| `aegis-dev` to `aegis-data/postgres:5432` | open | open |
+| `aegis-dev` to `aegis-data/nats:4222` | open | open |
+| cluster DNS from `aegis-dev` | resolves | resolves |
+
+A timeout would also count as denied: the script accepts either. This dataplane
+produces RST, so a reader expecting a silent drop should not read the refusal as
+a missing server. The script first proves the staging listeners are Ready, so a
+refusal cannot be a dead target.
 
 **6.3.2 Every allowed path that is missing an allow starts failing, and the
 symptom is not a policy error.** The two that matter here:
