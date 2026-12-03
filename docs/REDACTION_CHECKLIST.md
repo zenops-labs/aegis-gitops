@@ -1,71 +1,74 @@
 # Redaction checklist for published screenshots
 
-**Status: Draft.** **Next action:** for each image listed below, check it against
-the table, cover every item that is present, open the result and confirm the cover
-holds, then commit the image.
+**Status: Verified** for the files in `docs/screenshots/` as of this commit. Each file
+was opened after redaction and checked. **Next action:** apply this checklist to any new
+image before it is committed.
 
-This file lists identifiers by **type**, not by value. The values are not written
-here, because this repository must not contain an AWS account ID, a personal email
-address, a workstation IP or a resource identifier from the live account
-(`aegis-project` `AGENTS.md`). Find each value on the screen and cover it.
+This file lists identifiers by **type**, not by value. The values are not written here,
+because this repository must not contain an AWS account ID, a personal email address, a
+workstation IP or a live resource identifier (`aegis-project` `AGENTS.md`).
 
 ## Rules
 
-1. **Cover, do not crop, when an identifier is in the middle of a useful line.**
-   A crop can leave part of the value in the file metadata or the clipboard. Use a
-   solid black fill over the value.
-2. **Keep the surrounding text readable.** A reviewer must still see the command, the
-   status and the count. Cover the value only.
-3. **Zero credentials on any terminal screenshot.** An Argo CD admin password, a
-   kubeconfig token, a JWT or a base64 Secret value must not appear. If one does,
-   retake the screenshot. Covering is not enough, because the value was on screen.
-4. **Check the file, not the screen.** Open the saved PNG and confirm each cover.
-5. **Metadata.** Screenshots from macOS carry no location data, but a file saved from
-   a browser can carry the page URL. Check the URL bar before saving.
+1. **Cover the whole value, not part of it.** A cover that leaves the first or last
+   characters of an account ID or email still leaks it. Check the saved file.
+2. **Keep the surrounding text readable.** Cover the value, not the command or the status.
+3. **No credentials on any terminal screenshot.** An Argo CD admin password, a kubeconfig
+   token, a JWT or a base64 Secret value must not appear. If one does, retake the shot.
+4. **Check the file, not the screen.** Open the saved PNG and read it.
+5. **Check the status bar.** Browser status lines show the full console URL on hover,
+   including the account ID. It sits at the bottom edge of the image.
 
 ## Identifiers by type
 
-| Type | Where it appears | Cover? |
+| Type | Where it appears | Action |
 | --- | --- | --- |
-| AWS account ID (12 digits) | Console header and URLs; ARNs of the cluster, the cluster role and the node roles | Yes, every occurrence |
-| IAM user or account alias | Top-right of the AWS Console; any `aws sts` output | Yes |
-| Personal email | Shell prompts in terminal captures; Argo CD commit author lines | Yes |
-| Workstation public IP, with `/32` | EKS cluster, Networking, public access source allowlist | Yes |
-| EKS API server ID and OIDC issuer ID | API server endpoint; OIDC provider URL | Yes, both occurrences |
-| VPC, subnet, security group and KMS key IDs | VPC, Subnets, Security Groups, KMS, EKS Networking | Not secret, but cover if the page is public. Keep the resource names |
-| Load balancer DNS name | EC2 Load Balancers; Ingress status | No. The demo endpoint is public and named in the README. Cover if the page shows a different one |
-| Node private DNS names | `kubectl get nodes`; EKS compute pages | No. Private, and in the docs. Cover only if an account ID is in the same line |
-| Node and pod private IPs | `kubectl`, the policy output | No. Private RFC 1918 addresses |
+| AWS account ID (12 digits) | Console URLs, status-bar hover URLs, ARNs of roles and clusters | Cover every occurrence, including the parts of an ARN |
+| Personal email | Shell prompts; Argo CD commit author lines | Cover |
+| IAM user or account alias | Top-right of the console; `aws sts` output | Cover |
+| Workstation public IP with `/32` | EKS Networking, public access source allowlist | Cover |
+| EKS API server ID and OIDC issuer ID | API server endpoint; OIDC provider URL | Cover |
+| VPC, subnet, security group, KMS key, ENI and EC2 instance IDs | Console pages and `kubectl` output | Not secret. Cover if a page is published outside this repository |
+| Load balancer DNS name | EC2 Load Balancers; Ingress status | Not secret. The demo endpoint is named in the README |
+| Node private DNS names and private IPs | `kubectl`; EKS and Argo CD pages | Not secret. Private RFC 1918 addresses |
 
-## Images and what to check
+## Files and what was covered
 
-File names follow `docs/SCREENSHOT_INDEX.md`. Images marked *not on disk* have not
-been saved in the repository yet.
+Names follow `docs/SCREENSHOT_INDEX.md`.
 
-| File | Shows | Cover |
+| File | Covered | Not covered, and why |
 | --- | --- | --- |
-| `04-aws-eks-cluster.png` | EKS cluster overview | Done: account ID in the role ARN |
-| `10-ebpf-tc-hook.png` | `tc filter show` on a pod ENI | Done: email in both prompt lines |
-| `10-eks-cluster-overview.png` (*not on disk*) | Cluster status, Kubernetes version, node count | Account ID in the ARN; allowlist CIDR; API server ID; email in prompt |
-| `10a-eks-workloads.png` (*not on disk*) | Workloads, pod counts | Email in prompt, if shown |
-| `10b-eks-nodes.png` (*not on disk*) | Node utilization | Node private DNS names: no. Account ID if the page header is visible |
-| `10c-eks-access.png` (*not on disk*) | Access entries, authentication mode, Pod Identity | Account ID in each role ARN; IAM user or alias |
-| `10d-ec2-alb.png` (*not on disk*) | Load balancer provisioned by the controller | Account ID in the ARN; VPC and subnet IDs if you want them hidden |
-| `11-ebpf-agent-metrics.png` (*not on disk*) | `ebpf_sdk` counters from `:8162/metrics` | Email in prompt. Check that no pod name shows an account ID |
-| `12-argocd-ui-dev.png` (*not on disk*) | Argo CD resource tree for `dev` | Commit author email; repository URL if it shows a fork owner |
-| `12b-argocd-apps.png` (*not on disk*) | Four applications, Synced and Healthy | Commit author email |
+| `01-argocd-applications-cli.png` | Prompt email | Nothing else |
+| `03-ebpf-network-policy.png` | Prompt email | Nothing else |
+| `11-ebpf-agent-metrics.png` | Prompt email | Nothing else |
+| `12-argocd-ui-dev.png` | Commit author emails (sync and last sync) | Nothing else |
+| `15-eks-nodes.png` | Node-group name, by the user | Node names are private |
+| `16-eks-access.png` | Account ID in all three ARNs, principal and username | Nothing |
+| `17-ec2-alb.png` | VPC ID, by the user | Load balancer name shows the public ALB prefix |
+| `19-eks-pods-list.png` | Status-bar console URL, which holds the account ID | Nothing |
+| `20-eks-node-detail.png` | Private node name, by the user | EC2 instance ID is visible. Not secret |
+| `22-ebpf-tc-hook-node-inspect.png` | Prompt email | Nothing else |
+| `23-policyendpoints-head.png` | Prompt email | Nothing else |
+| `25-argocd-ui-dev-network.png` | Commit author emails | Nothing else |
+| `26-argocd-ui-platform-data.png` | Commit author emails | Nothing else |
+| `28-argocd-ui-staging-pods.png` | Commit author emails | Nothing else |
+| `10-ebpf-tc-hook.png` | Prompt emails | Nothing else |
+| `04-aws-eks-cluster.png` | Account ID in role ARN | Nothing else |
+
+Files with no identifier that needs covering: `02`, `12b`, `13`, `14`, `18`, `21`, `24`,
+`27`, `29`, `30`.
 
 ## Caption rule for `11-ebpf-agent-metrics.png`
 
-The `:8162/metrics` endpoint does not expose packet-drop counters. The caption must
-say the counters are SDK call counts for the policy agent. It must not say they count
-dropped packets. The `10-ebpf-tc-hook.png` capture shows only that the hook is
-attached.
+The output is SDK call counts and latency summaries from the policy agent, metric names
+`awsnodeagent_aws_ebpf_sdk_latency_ms_*`. It contains no packet-drop counter. The caption
+must not say it counts dropped packets.
 
 ## Before any image is committed
 
-- [ ] Every row above that applies is covered in the PNG, and the PNG opened and checked.
-- [ ] No account ID, email, workstation IP, API server ID or OIDC ID is visible.
+- [ ] Every identifier in the table above that applies is covered in the saved file.
+- [ ] The file was opened and read after covering. The status bar and the prompt were
+      checked.
 - [ ] No token, password or base64 Secret value is visible.
-- [ ] The file name matches the index.
+- [ ] The file name matches `SCREENSHOT_INDEX.md`.
 - [ ] `git diff --cached` shows only the PNG and the Markdown that embeds it.

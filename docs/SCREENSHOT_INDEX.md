@@ -1,58 +1,58 @@
-# Screenshot index and redaction checklist
+# Screenshot index
 
-**Status: Draft.** Files marked *committed* are in `docs/screenshots/`. Files marked
-*to save* have been captured but are not yet in the repository.
-**Next action:** save each *to save* image under the name below, redact it as the
-checklist says, then commit.
+**Status: Verified** for the files below. Each file was opened after redaction and
+checked by eye. **Next action:** none for the set; the remaining gaps are listed at the
+end.
 
-## Rules before any image is committed
+Redaction rules and the checklist are in [`REDACTION_CHECKLIST.md`](REDACTION_CHECKLIST.md).
 
-1. **No AWS account ID.** The 12-digit number in ARNs must be covered. The repository
-   rule forbids committing it, and an image is a copy of the text.
-2. **No personal email or login name.** Shell prompts and Argo CD commit lines show the
-   operator's email. Cover it.
-3. **No credentials.** Never show the Argo CD admin password, a JWT, or a database
-   password on screen. If one appears, retake the shot.
-4. **Private IPs and node names are acceptable.** They are inside the VPC and are
-   already in the documentation.
-5. **Public ALB hostname is acceptable.** It is the demo endpoint, and the README
-   already names it.
+## Files
 
-To redact, use Preview's Shape tool and fill with black, or ImageMagick:
+| File | Shows | Redaction applied |
+| --- | --- | --- |
+| `01-argocd-applications-cli.png` | `kubectl -n argocd get applications`: 4 of 4 Synced and Healthy | Email in prompt |
+| `02-live-alb-smoke-test.png` | Authenticated 8-step smoke test, 8 of 8 PASS, live ALB | None needed |
+| `03-ebpf-network-policy.png` | `verify-network-policy.sh`: cross-environment RST, data plane open | Email in prompt |
+| `04-aws-eks-cluster.png` | EKS cluster overview | Account ID in role ARN |
+| `10-ebpf-tc-hook.png` | `tc filter show` on a pod ENI: `direct-action`, `jited` | Email in prompts |
+| `11-ebpf-agent-metrics.png` | `curl localhost:8162/metrics`: eBPF SDK call counts and latency | Email in prompt |
+| `12-argocd-ui-dev.png` | Argo CD resource tree for `dev` (tree view) | Commit author emails |
+| `12b-argocd-apps.png` | Argo CD applications tiles: dev, platform-data, prod-sim, staging, Healthy and Synced | None needed |
+| `13-eks-cluster-overview.png` | EKS cluster list: `lab-aegis`, Active, Kubernetes 1.34 | None needed |
+| `14-eks-workloads.png` | Workload status: 28 pods running, 3 DaemonSets | None needed |
+| `15-eks-nodes.png` | Three `t4g.small` Spot nodes in one managed node group | Node-group name partly covered by the user |
+| `16-eks-access.png` | Three IAM access entries | Account ID in each ARN |
+| `17-ec2-alb.png` | EC2 load balancer: internet-facing, 2 AZs | VPC ID partly covered by the user |
+| `18-eks-cluster-resources.png` | Cluster resources: 28 pods, 3 nodes, 3 access entries, 1 Pod Identity, EKS API and ConfigMap auth mode | None needed |
+| `19-eks-pods-list.png` | Pods list, 28 running | Account ID in the status-bar console URL |
+| `20-eks-node-detail.png` | One node: Ready, `linux/arm64`, `t4g.small`, Spot | Private node name partly covered by the user. EC2 instance ID visible |
+| `21-eks-node-capacity.png` | Same node: 11 of 11 pods allocated | None needed |
+| `22-ebpf-tc-hook-node-inspect.png` | `tc filter show` on the node ENI, run via a privileged inspection pod | Email in prompt |
+| `23-policyendpoints-head.png` | `policyendpoints` list, first part, after verify | Email in prompt |
+| `24-policyendpoints-tail.png` | `policyendpoints` list, remaining namespaces | None needed |
+| `25-argocd-ui-dev-network.png` | Argo CD network view for `dev`: ALB, Service, Deployment, Pod | Commit author emails |
+| `26-argocd-ui-platform-data.png` | Argo CD tree for `platform-data`: NATS, Postgres, NetworkPolicies | Commit author emails |
+| `27-argocd-nats-jetstream-logs.png` | NATS pod log: JetStream started, ready on 4222 | None needed |
+| `28-argocd-ui-staging-pods.png` | Argo CD pods view for `staging`, grouped by node | Commit author emails |
+| `29-argocd-applicationsets.png` | Argo CD ApplicationSets: `aegis-environments-auto`, `aegis-environments-manual` | None needed |
+| `30-argocd-resources-list.png` | Argo CD resources list across the four applications | None needed |
 
-```bash
-magick in.png -fill black -draw "rectangle X1,Y1 X2,Y2" out.png
-```
+## Captions must not claim what the images do not show
 
-Check the output by opening it, not by trusting the coordinates.
+- `11-ebpf-agent-metrics.png` shows SDK call counts and latency summaries from the
+  policy agent. The metric names are `awsnodeagent_aws_ebpf_sdk_latency_ms_*`. There is
+  no packet-drop counter in this output, so no caption may say packets were dropped.
+- `10-ebpf-tc-hook.png` and `22-ebpf-tc-hook-node-inspect.png` show that the eBPF
+  program is attached to the ENI. They do not show per-packet verdicts.
+- The Argo CD images show sync and health state. None of them shows a canary, a traffic
+  split or Argo Rollouts, because none is installed.
 
-## Index
+## Still missing
 
-| File | Shows | Status | Redact |
-| --- | --- | --- | --- |
-| `01-eks-graviton-argocd.png` | Nodes, `kubectl -n argocd get applications` 4 of 4 | to save | prompt email |
-| `02-live-alb-smoke-test.png` | Smoke test, 8 of 8 PASS, live ALB | to save | prompt email |
-| `03-ebpf-network-policy.png` | Packet test and PolicyEndpoints | to save | prompt email |
-| `04-aws-eks-cluster.png` | EKS cluster overview | **committed** | account ID in the role ARN (done) |
-| `05-aws-alb-lb-active.png` | Load balancers, `k8s-aegisdev` Active | to save | account ID in the Load balancer ARN row |
-| `05b-alb-targets-healthy.png` | Target group, 1 healthy target on 8080 | to save | account ID in the target group ARN, at the top |
-| `06-eks-compute-nodes.png` | Three `t4g.small` Spot nodes, node group Active | to save | none seen |
-| `07-eks-access-entries.png` | Three IAM access entries | to save | account ID in all three ARNs |
-| `08-eks-cluster-monitoring.png` | API server request graphs | to save | none seen |
-| `09-eks-resources-workloads.png` | Workload status, pods and deployments | to save | none seen |
-| `10-ebpf-tc-hook.png` | `tc filter show` on a pod ENI, `direct-action` and `jited` | **committed** | login email in the prompts (done) |
-| `11-ebpf-agent-metrics.png` | `:8162` eBPF SDK counters | to save | prompt email |
-| `12-argocd-ui-dev.png` | Argo CD app tree for `dev` | to save | commit author email in the header |
-| `12b-argocd-ui-platform-data.png` | Argo CD app tree for `platform-data` | to save | commit author email |
-| `12c-argocd-ui-staging.png` | Argo CD app tree for `staging` | to save | commit author email |
-| `12d-argocd-ui-prod-sim.png` | Argo CD app tree for `prod-sim` | to save | commit author email |
-| `13-outbox-rows.png` | Count from the `outbox` table | to save | none, if the output is a count only |
+| Planned | What it would show | How to get it |
+| --- | --- | --- |
+| `05b-alb-targets-healthy.png` | Target group with one healthy target on 8080 | EC2 > Target Groups > the `k8s-aegisdev` group > Targets tab. Cover the account ID in the target group ARN |
+| `31-outbox-rows.png` | Outbox rows after a create | A count query on the `outbox` table. Show the count, not the payloads |
+| `32-teardown-summary.png` | Output of `teardown-eks.sh --yes` | Take it last, after teardown is approved |
 
-## Notes on what each image is *not*
-
-- `11-ebpf-agent-metrics.png` shows eBPF SDK call counters only. It has **no
-  packet-drop counter**, and the caption must not say it does.
-- `10-ebpf-tc-hook.png` shows the hook is attached. It does not show per-packet
-  verdicts, and it does not measure lookup cost.
-- The Argo CD screenshots show sync and health state. They show no Argo Rollouts,
-  canary or traffic split, because none is installed.
+Teardown has not been run. `docs/SCREENSHOT_INDEX.md` records that it is pending.

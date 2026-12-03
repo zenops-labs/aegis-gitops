@@ -43,6 +43,72 @@ still to save.
 
 ![tc filter show on a pod ENI: the eBPF policy program attached with direct-action and jited](docs/screenshots/10-ebpf-tc-hook.png)
 
+## Screenshot gallery
+
+Captured from `lab-aegis` on 2026-12-03. Every image is redacted as
+[`docs/REDACTION_CHECKLIST.md`](docs/REDACTION_CHECKLIST.md) requires. The full list is in
+[`docs/SCREENSHOT_INDEX.md`](docs/SCREENSHOT_INDEX.md).
+
+**The cluster.** EKS 1.34 in `ap-southeast-2`, three `t4g.small` Spot nodes in one managed
+node group, 28 pods running.
+
+![EKS cluster list: lab-aegis is Active on Kubernetes 1.34](docs/screenshots/13-eks-cluster-overview.png)
+
+![EKS cluster resources: 28 pods, 3 nodes, 3 IAM access entries, 1 Pod Identity](docs/screenshots/18-eks-cluster-resources.png)
+
+![Three arm64 t4g.small Spot nodes in one managed node group](docs/screenshots/15-eks-nodes.png)
+
+![One node at full pod allocation: 11 of 11 pods](docs/screenshots/21-eks-node-capacity.png)
+
+**Access.** Three IAM access entries: the EKS service role, the node role and the admin role.
+
+![IAM access entries for lab-aegis](docs/screenshots/16-eks-access.png)
+
+**Load balancer.** The internet-facing ALB for the dev ingress, across two availability zones.
+
+![Internet-facing load balancer for the dev ingress](docs/screenshots/17-ec2-alb.png)
+
+**GitOps.** Argo CD reconciles four applications, all Synced and Healthy.
+
+![kubectl: four applications Synced and Healthy](docs/screenshots/01-argocd-applications-cli.png)
+
+![Argo CD applications: dev, platform-data, prod-sim, staging](docs/screenshots/12b-argocd-apps.png)
+
+![Argo CD resource tree for dev: Ingress, Service, Deployment, ReplicaSets, pods](docs/screenshots/12-argocd-ui-dev.png)
+
+![Argo CD resource tree for platform-data: NATS and Postgres with their policies](docs/screenshots/26-argocd-ui-platform-data.png)
+
+![Argo CD pods for staging, grouped by node](docs/screenshots/28-argocd-ui-staging-pods.png)
+
+![Argo CD ApplicationSets that generate the four applications](docs/screenshots/29-argocd-applicationsets.png)
+
+![Argo CD resources across the four applications](docs/screenshots/30-argocd-resources-list.png)
+
+**The request path.** The authenticated smoke test passes 8 of 8 through the live ALB.
+
+![Smoke test: 8 of 8 steps passed through the live ALB](docs/screenshots/02-live-alb-smoke-test.png)
+
+![NATS pod log: JetStream started and ready on port 4222](docs/screenshots/27-argocd-nats-jetstream-logs.png)
+
+**Kernel enforcement.** The VPC CNI policy agent enforces NetworkPolicy with eBPF. The
+packet test shows cross-environment traffic refused with RST, while the shared data plane
+and DNS stay open.
+
+![verify-network-policy: cross-environment traffic refused, data plane open](docs/screenshots/03-ebpf-network-policy.png)
+
+![PolicyEndpoints for the namespaces, first part](docs/screenshots/23-policyendpoints-head.png)
+
+![PolicyEndpoints for the namespaces, remaining part](docs/screenshots/24-policyendpoints-tail.png)
+
+![tc filter show on a pod ENI: the policy program attached with direct-action and jited](docs/screenshots/10-ebpf-tc-hook.png)
+
+![tc filter show on the node ENI, run from an inspection pod](docs/screenshots/22-ebpf-tc-hook-node-inspect.png)
+
+![Policy agent metrics: eBPF SDK API call counts and latency](docs/screenshots/11-ebpf-agent-metrics.png)
+
+The metrics image shows call counts and latency summaries for the agent's eBPF SDK calls.
+It has no packet-drop counter, and nothing in this section claims one.
+
 ## Responsibility
 
 | Owns | Does not own |
