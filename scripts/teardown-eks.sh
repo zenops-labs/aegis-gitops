@@ -175,26 +175,56 @@ aws_() { aws --region "${AWS_REGION}" "$@"; }
 # is no state or no cluster resource in it. Read with awk rather than
 # `tofu output`: output initialises the working directory and writes a provider
 # cache before the reader has decided to destroy anything.
-tofu_state_cluster() {
-  local state
+#
+# FAILS CLOSED. A state file that cannot be read returns 1, and every caller then
+# stops. The first version ran python with `2>/dev/null && return 0`, so an
+# unreadable state looked like an empty one, and the state-mismatch guard that
+# protects a different cluster's stack was silently skipped.
+#
+# The program exits 0 when it found names, 1 when it found none, and 2 when it
+# could not read the file. Nothing else maps to "found".
+PY_STATE_NAMES='import json, sys
+try:
+    data = json.load(open(sys.argv[1]))
+except Exception as err:
+    sys.stderr.write("cannot read state: %s\n" % err)
+    sys.exit(2)
+found = False
+# attributes.name is the resource name. The resource "name" field is the address
+# label ("this"), which is not what is being looked for.
+for resource in data.get("resources", []):
+    if resource.get("type") != sys.argv[2]:
+        continue
+    for instance in resource.get("instances", []):
+        name = instance.get("attributes", {}).get("name")
+        if name:
+            print(name)
+            found = True
+sys.exit(0 if found else 1)'
+
+# state_resource_names TYPE: one name per line for every resource of TYPE in the
+# OpenTofu state. Empty output when there are none. Returns 1 if a state file exists
+# and cannot be read.
+state_resource_names() {
+  local type="$1" state names rc
   for state in "${TF_DIR}/terraform.tfstate" "${TF_DIR}/terraform.tfstate.d"/*/terraform.tfstate; do
     [ -f "${state}" ] || continue
-    python3 - "$state" <<'PY' 2>/dev/null && return 0
-import json, sys
-
-# attributes.name is the EKS cluster's name. The resource's own "name" field is
-# the address label ("this") and is not what is being looked for.
-for resource in json.load(open(sys.argv[1])).get("resources", []):
-    if resource.get("type") == "aws_eks_cluster":
-        for instance in resource.get("instances", []):
-            name = instance.get("attributes", {}).get("name")
-            if name:
-                print(name)
-                raise SystemExit(0)
-raise SystemExit(1)
-PY
+    rc=0
+    names="$(python3 -c "${PY_STATE_NAMES}" "${state}" "${type}")" || rc=$?
+    case "${rc}" in
+      0) printf '%s\n' "${names}" ;;
+      1) ;;
+      *) printf 'error: cannot read the OpenTofu state at %s\n' "${state}" >&2; return 1 ;;
+    esac
   done
   return 0
+}
+
+# Prints the EKS cluster name recorded in the state, or nothing when there is none.
+tofu_state_cluster() {
+  local names
+  names="$(state_resource_names aws_eks_cluster)" || return 1
+  printf '%s\n' "${names}" | head -n 1
 }
 
 # eksctl records which clusters it created, and `eksctl get cluster` is the
@@ -223,19 +253,36 @@ sys.exit(0 if any(str(r.get("EksctlCreated", r.get("eksctlCreated", ""))).lower(
 }
 
 # ------------------------------------------------------------------- AWS state
+#
+# FAILS CLOSED. Only ResourceNotFoundException means "the cluster is gone, look for
+# its VPC by tag". Any other failure (expired credentials, a throttle, a network
+# error) returns 1, and the caller stops rather than deleting against a guess.
 vpc_id() {
-  local id
+  local id rc=0 err
   id="$(aws_ eks describe-cluster --name "${CLUSTER_NAME}" \
-    --query 'cluster.resourcesVpcConfig.vpcId' --output text 2>/dev/null || true)"
-  if [ -n "${id}" ] && [ "${id}" != "None" ]; then
-    printf '%s' "${id}"
-    return 0
+    --query 'cluster.resourcesVpcConfig.vpcId' --output text 2>&1)" || rc=$?
+  if [ "${rc}" -eq 0 ]; then
+    if [ -n "${id}" ] && [ "${id}" != "None" ]; then
+      printf '%s' "${id}"
+      return 0
+    fi
+  else
+    case "${id}" in
+      *ResourceNotFoundException*) ;;
+      *)
+        # Print the error code only. The full message can echo an ARN, and an ARN
+        # carries the account ID.
+        err="$(printf '%s' "${id}" | sed -n 's/.*(\([A-Za-z.]*\)).*/\1/p' | head -n 1)"
+        printf 'error: describe-cluster failed (%s); refusing to guess the VPC\n' "${err:-unknown}" >&2
+        return 1 ;;
+    esac
   fi
   # The cluster is gone but its VPC may not be: find it by the Name tag the
   # infrastructure module puts on the VPC, "<env>-<project>-vpc".
-  aws_ ec2 describe-vpcs \
+  id="$(aws_ ec2 describe-vpcs \
     --filters "Name=tag:Name,Values=*${CLUSTER_NAME}*" \
-    --query 'Vpcs[0].VpcId' --output text 2>/dev/null | sed -e 's/^None$//'
+    --query 'Vpcs[0].VpcId' --output text)" || return 1
+  printf '%s' "${id}" | sed -e 's/^None$//'
 }
 
 # One line per ALB: "<name>|<value of the controller's cluster tag>".
@@ -388,7 +435,7 @@ wait_for_zero_albs() {
 # object, which is what makes a second run safe.
 delete_vpc_by_tag() {
   local vpc subnets sgs igws rts eips id
-  vpc="$(vpc_id)"
+  vpc="$(vpc_id)" || die 'could not determine the VPC; nothing was deleted'
   if [ -z "${vpc}" ]; then
     log 'no VPC matches this cluster; nothing to delete'
     return 0
@@ -507,6 +554,53 @@ EOF
   return 0
 }
 
+# ------------------------------------------------------------ ECR repositories
+# `tofu destroy` cannot delete an ECR repository that still holds images, and the
+# destroy fails with exit 1 when one does. The lab's repositories hold the
+# digest-pinned images the manifests reference, and the owner decided they are to be
+# deleted with the stack. So this step empties, in this stack's state only, every
+# repository it manages, and nothing else in the account. The preview prints the
+# repository names and counts, never digests.
+#
+# Images are deleted in one batch, so a repository with more than 100 images stops
+# the run and is left for a person to clear by hand.
+empty_state_ecr_repositories() {
+  local repos repo count ids failed
+  repos="$(state_resource_names aws_ecr_repository)" \
+    || die 'cannot read the OpenTofu state; refusing to empty ECR repositories'
+  if [ -z "${repos}" ]; then
+    log 'no ECR repositories in the OpenTofu state'
+    return 0
+  fi
+  log 'ECR repositories in the OpenTofu state'
+  while IFS= read -r repo; do
+    [ -n "${repo}" ] || continue
+    ids="$(aws_ ecr list-images --repository-name "${repo}" \
+      --query 'imageIds[]' --output json)" \
+      || die "list-images failed for ${repo}; nothing was deleted from it"
+    count="$(printf '%s' "${ids}" | python3 -c 'import json, sys; print(len(json.load(sys.stdin)))')" \
+      || die "could not count images in ${repo}"
+    note "${repo}: ${count} image(s)"
+    [ "${count}" = "0" ] && continue
+    if [ "${APPLY}" = "0" ]; then
+      note 'preview: images not deleted'
+      continue
+    fi
+    if [ "${count}" -gt 100 ]; then
+      die "${repo} holds more than 100 images; clear it by hand with batch-delete-image, then re-run"
+    fi
+    # A per-image failure comes back in `failures` with a zero exit status, so the
+    # exit status alone would report a repository that still holds images as empty.
+    failed="$(aws_ ecr batch-delete-image --repository-name "${repo}" --image-ids "${ids}" \
+      --query 'length(failures)' --output text)" \
+      || die "batch-delete-image failed for ${repo}"
+    [ "${failed}" = "0" ] || die "${failed} image(s) could not be deleted from ${repo}"
+    note "deleted ${count} image(s) from ${repo}"
+  done <<EOF
+${repos}
+EOF
+}
+
 # --------------------------------------------------------------------- destroy
 destroy_via_tofu() {
   require_tool tofu
@@ -523,6 +617,7 @@ destroy_via_tofu() {
   cp "${TFVARS}" "${TMP_DIR}/destroy.tfvars"
 
   log "tofu destroy in ${TF_DIR} (region ${AWS_REGION})"
+  empty_state_ecr_repositories
   if [ "${APPLY}" = "0" ]; then
     note 'preview: destroy not run, and no -destroy plan either, because a plan initialises the root and writes a provider cache before you have agreed to anything'
     return 0
@@ -732,7 +827,7 @@ print_plan() {
       provider='OpenTofu or other'
     fi
   fi
-  state_cluster="$(tofu_state_cluster)"
+  state_cluster="$(tofu_state_cluster)" || die 'cannot read the OpenTofu state; nothing was deleted'
 
   printf '\n%s\n' 'About to tear down:'
   printf '  region          %s\n' "${AWS_REGION}"
@@ -790,7 +885,7 @@ main() {
 
   # See "Provenance": a Tofu stack describing a different cluster must not be
   # destroyed by accident.
-  state_cluster="$(tofu_state_cluster)"
+  state_cluster="$(tofu_state_cluster)" || die 'cannot read the OpenTofu state; nothing was deleted'
   if [ -n "${state_cluster}" ] && [ "${state_cluster}" != "${CLUSTER_NAME}" ] \
      && [ "${ALLOW_NON_ADOPTED_DESTROY:-no}" != "yes" ]; then
     die "envs/lab state describes '${state_cluster}', not '${CLUSTER_NAME}'. A destroy there would delete a different stack. Set CLUSTER_NAME to the cluster you mean, or ALLOW_NON_ADOPTED_DESTROY=yes to destroy the Tofu stack on its own."
