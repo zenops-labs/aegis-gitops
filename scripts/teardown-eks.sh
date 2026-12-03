@@ -62,6 +62,10 @@
 #      has not hung: it is waiting for a load balancer nobody deleted. This is
 #      the number one cause.
 #   3. The cluster, by the path the provenance check selected.
+#   2b. Unattached target groups tagged for this cluster. The controller usually
+#      removes these with the ALB; a rolled-back Ingress can leave one behind.
+#   3b. After a clean destroy, the kubeconfig context, cluster and user entries for
+#      CLUSTER_NAME are removed. A re-run after a failed destroy keeps them.
 #   4. Leftovers: NAT gateways, Elastic IPs, load balancers, EKS clusters, worker
 #      instances. NAT gateways bill hourly whether or not they route anything,
 #      and an Elastic IP not attached to a running NAT gateway bills hourly too.
@@ -171,26 +175,56 @@ aws_() { aws --region "${AWS_REGION}" "$@"; }
 # is no state or no cluster resource in it. Read with awk rather than
 # `tofu output`: output initialises the working directory and writes a provider
 # cache before the reader has decided to destroy anything.
-tofu_state_cluster() {
-  local state
+#
+# FAILS CLOSED. A state file that cannot be read returns 1, and every caller then
+# stops. The first version ran python with `2>/dev/null && return 0`, so an
+# unreadable state looked like an empty one, and the state-mismatch guard that
+# protects a different cluster's stack was silently skipped.
+#
+# The program exits 0 when it found names, 1 when it found none, and 2 when it
+# could not read the file. Nothing else maps to "found".
+PY_STATE_NAMES='import json, sys
+try:
+    data = json.load(open(sys.argv[1]))
+except Exception as err:
+    sys.stderr.write("cannot read state: %s\n" % err)
+    sys.exit(2)
+found = False
+# attributes.name is the resource name. The resource "name" field is the address
+# label ("this"), which is not what is being looked for.
+for resource in data.get("resources", []):
+    if resource.get("type") != sys.argv[2]:
+        continue
+    for instance in resource.get("instances", []):
+        name = instance.get("attributes", {}).get("name")
+        if name:
+            print(name)
+            found = True
+sys.exit(0 if found else 1)'
+
+# state_resource_names TYPE: one name per line for every resource of TYPE in the
+# OpenTofu state. Empty output when there are none. Returns 1 if a state file exists
+# and cannot be read.
+state_resource_names() {
+  local type="$1" state names rc
   for state in "${TF_DIR}/terraform.tfstate" "${TF_DIR}/terraform.tfstate.d"/*/terraform.tfstate; do
     [ -f "${state}" ] || continue
-    python3 - "$state" <<'PY' 2>/dev/null && return 0
-import json, sys
-
-# attributes.name is the EKS cluster's name. The resource's own "name" field is
-# the address label ("this") and is not what is being looked for.
-for resource in json.load(open(sys.argv[1])).get("resources", []):
-    if resource.get("type") == "aws_eks_cluster":
-        for instance in resource.get("instances", []):
-            name = instance.get("attributes", {}).get("name")
-            if name:
-                print(name)
-                raise SystemExit(0)
-raise SystemExit(1)
-PY
+    rc=0
+    names="$(python3 -c "${PY_STATE_NAMES}" "${state}" "${type}")" || rc=$?
+    case "${rc}" in
+      0) printf '%s\n' "${names}" ;;
+      1) ;;
+      *) printf 'error: cannot read the OpenTofu state at %s\n' "${state}" >&2; return 1 ;;
+    esac
   done
   return 0
+}
+
+# Prints the EKS cluster name recorded in the state, or nothing when there is none.
+tofu_state_cluster() {
+  local names
+  names="$(state_resource_names aws_eks_cluster)" || return 1
+  printf '%s\n' "${names}" | head -n 1
 }
 
 # eksctl records which clusters it created, and `eksctl get cluster` is the
@@ -219,19 +253,36 @@ sys.exit(0 if any(str(r.get("EksctlCreated", r.get("eksctlCreated", ""))).lower(
 }
 
 # ------------------------------------------------------------------- AWS state
+#
+# FAILS CLOSED. Only ResourceNotFoundException means "the cluster is gone, look for
+# its VPC by tag". Any other failure (expired credentials, a throttle, a network
+# error) returns 1, and the caller stops rather than deleting against a guess.
 vpc_id() {
-  local id
+  local id rc=0 err
   id="$(aws_ eks describe-cluster --name "${CLUSTER_NAME}" \
-    --query 'cluster.resourcesVpcConfig.vpcId' --output text 2>/dev/null || true)"
-  if [ -n "${id}" ] && [ "${id}" != "None" ]; then
-    printf '%s' "${id}"
-    return 0
+    --query 'cluster.resourcesVpcConfig.vpcId' --output text 2>&1)" || rc=$?
+  if [ "${rc}" -eq 0 ]; then
+    if [ -n "${id}" ] && [ "${id}" != "None" ]; then
+      printf '%s' "${id}"
+      return 0
+    fi
+  else
+    case "${id}" in
+      *ResourceNotFoundException*) ;;
+      *)
+        # Print the error code only. The full message can echo an ARN, and an ARN
+        # carries the account ID.
+        err="$(printf '%s' "${id}" | sed -n 's/.*(\([A-Za-z.]*\)).*/\1/p' | head -n 1)"
+        printf 'error: describe-cluster failed (%s); refusing to guess the VPC\n' "${err:-unknown}" >&2
+        return 1 ;;
+    esac
   fi
   # The cluster is gone but its VPC may not be: find it by the Name tag the
   # infrastructure module puts on the VPC, "<env>-<project>-vpc".
-  aws_ ec2 describe-vpcs \
+  id="$(aws_ ec2 describe-vpcs \
     --filters "Name=tag:Name,Values=*${CLUSTER_NAME}*" \
-    --query 'Vpcs[0].VpcId' --output text 2>/dev/null | sed -e 's/^None$//'
+    --query 'Vpcs[0].VpcId' --output text)" || return 1
+  printf '%s' "${id}" | sed -e 's/^None$//'
 }
 
 # One line per ALB: "<name>|<value of the controller's cluster tag>".
@@ -241,21 +292,34 @@ vpc_id() {
 # resource for an ALB whose own describe-tags already listed the tag. A tag
 # filter there could therefore report zero ALBs and let the destroy proceed while
 # the load balancer still held the subnets.
+#
+# FAILS CLOSED. An AWS error is not "no ALBs". The first version of this function
+# hid errors with `2>/dev/null || true`, so one failed call read as zero load
+# balancers and the destroy ran into a subnet still held by a live ALB. Errors
+# now reach stderr and stop the run under `set -e`, which is the point.
+#
+# Every failure is returned explicitly. Bash 3.2, which macOS ships, does not
+# reliably propagate `set -e` out of a function that runs inside `$(...)`, so
+# relying on errexit here let a failed AWS call read as "no ALBs" in the first
+# version of this function.
 albs() {
-  local arns
+  local arns tags_json
   arns="$(aws_ elbv2 describe-load-balancers \
-    --query 'LoadBalancers[?Type==`application`].LoadBalancerArn' --output text 2>/dev/null || true)"
+    --query 'LoadBalancers[?Type==`application`].LoadBalancerArn' --output text)" \
+    || { printf 'error: describe-load-balancers failed\n' >&2; return 1; }
   case "${arns}" in ''|'None') return 0 ;; esac
   # shellcheck disable=SC2086 # the ARN list is newline separated on purpose
-  aws_ elbv2 describe-tags --resource-arns ${arns} --output json 2>/dev/null \
-    | python3 -c 'import json, sys
+  tags_json="$(aws_ elbv2 describe-tags --resource-arns ${arns} --output json)" \
+    || { printf 'error: describe-tags failed\n' >&2; return 1; }
+  printf '%s' "${tags_json}" | python3 -c 'import json, sys
 for group in json.load(sys.stdin).get("TagDescriptions", []):
     tags = {t["Key"]: t["Value"] for t in group.get("Tags", [])}
     # The load balancer NAME is "app/<name>/<id>"; the last segment is the
     # opaque id, and printing it as the name is how a report about an ALB ends
     # up naming something that cannot be found in the console.
     name = group.get("ResourceArn", "").rsplit("/")[-2]
-    print("%s|%s" % (name, tags.get("elbv2.k8s.aws/cluster", "")))' 2>/dev/null || true
+    print("%s|%s" % (name, tags.get("elbv2.k8s.aws/cluster", "")))' \
+    || { printf 'error: could not parse load balancer tags\n' >&2; return 1; }
 }
 
 # ALBs that belong to CLUSTER_NAME. Two tests, because neither is complete on its
@@ -263,7 +327,10 @@ for group in json.load(sys.stdin).get("TagDescriptions", []):
 # name is "<cluster>-<hash>" but is truncated at 32 characters. An ALB tagged for
 # a DIFFERENT cluster is never reported as this cluster's leftover.
 cluster_albs() {
-  local name tag
+  local name tag listing
+  # Captured first, so a failure in albs() stops the run here. Inside a heredoc
+  # the substitution would not trigger `set -e`.
+  listing="$(albs)" || return 1
   while IFS='|' read -r name tag; do
     [ -n "${name}" ] || continue
     if [ "${tag}" = "${CLUSTER_NAME}" ]; then
@@ -274,7 +341,7 @@ cluster_albs() {
       esac
     fi
   done <<EOF
-$(albs)
+${listing}
 EOF
 }
 
@@ -340,7 +407,7 @@ wait_for_zero_albs() {
   local deadline now remaining found count
   deadline=$(( $(date +%s) + POLL_TIMEOUT_S ))
   while :; do
-    found="$(cluster_albs)"
+    found="$(cluster_albs)" || die 'could not list load balancers; refusing to report zero ALBs'
     count="$(printf '%s' "${found}" | grep -c . || true)"
     [ "${count}" = "0" ] && break
     now="$(date +%s)"
@@ -368,7 +435,7 @@ wait_for_zero_albs() {
 # object, which is what makes a second run safe.
 delete_vpc_by_tag() {
   local vpc subnets sgs igws rts eips id
-  vpc="$(vpc_id)"
+  vpc="$(vpc_id)" || die 'could not determine the VPC; nothing was deleted'
   if [ -z "${vpc}" ]; then
     log 'no VPC matches this cluster; nothing to delete'
     return 0
@@ -412,6 +479,128 @@ delete_vpc_by_tag() {
   fi
 }
 
+# ------------------------------------------------------------ target groups
+# The controller normally deletes an ALB's target groups together with the ALB. A
+# target group from a rolled-back Ingress can outlive it. An unattached target
+# group holds no ENI and bills nothing, so this is tidiness: it stops a stale
+# group naming the cluster from showing up in the console. Only groups tagged for
+# CLUSTER_NAME are touched.
+delete_orphan_target_groups() {
+  local arns owned tg
+  arns="$(aws_ elbv2 describe-target-groups \
+    --query 'TargetGroups[?length(LoadBalancerArns)==`0`].TargetGroupArn' \
+    --output text 2>/dev/null || true)"
+  case "${arns}" in ''|'None') log 'no unattached target groups'; return 0 ;; esac
+
+  # describe-tags takes at most 20 ARNs per call. A lab holds far fewer than that;
+  # more than 20 would be reported here rather than silently skipped.
+  if [ "$(printf '%s\n' ${arns} | wc -l | tr -d ' ')" -gt 20 ]; then
+    die 'more than 20 unattached target groups; list them by hand, this step does not page'
+  fi
+  owned="$(aws_ elbv2 describe-tags --resource-arns ${arns} --output json 2>/dev/null \
+    | CN="${CLUSTER_NAME}" python3 -c 'import json, os, sys
+for group in json.load(sys.stdin).get("TagDescriptions", []):
+    tags = {t["Key"]: t["Value"] for t in group.get("Tags", [])}
+    if tags.get("elbv2.k8s.aws/cluster") == os.environ["CN"]:
+        print(group["ResourceArn"])' 2>/dev/null || true)"
+
+  if [ -z "${owned}" ]; then
+    log "no unattached target groups tagged for ${CLUSTER_NAME}"
+    return 0
+  fi
+  log "unattached target groups tagged for ${CLUSTER_NAME}:"
+  while IFS= read -r tg; do
+    [ -n "${tg}" ] || continue
+    note "${tg##*:targetgroup/}"
+    if [ "${APPLY}" = "1" ]; then
+      aws_ elbv2 delete-target-group --target-group-arn "${tg}" >/dev/null 2>&1 \
+        || note 'delete-target-group failed; it may already be gone'
+    fi
+  done <<EOF
+${owned}
+EOF
+  [ "${APPLY}" = "0" ] && note 'preview: not deleted'
+  return 0
+}
+
+# ------------------------------------------------------------ kubeconfig
+# `aws eks update-kubeconfig` names the context, cluster and user with the cluster
+# ARN, so the match is on the "/cluster/<name>" suffix and never on a substring. A
+# context for a different cluster, even in this region, is left alone. Output
+# prints the name, never the ARN, because the ARN carries the account ID.
+prune_kubeconfig() {
+  if ! kubectl_present; then
+    note 'kubectl is not installed; no kubeconfig to prune'
+    return 0
+  fi
+  local ctx
+  while IFS= read -r ctx; do
+    [ -n "${ctx}" ] || continue
+    case "${ctx}" in
+      */cluster/"${CLUSTER_NAME}") ;;
+      *) continue ;;
+    esac
+    if [ "${APPLY}" = "0" ]; then
+      note "preview: kubeconfig entries for ${CLUSTER_NAME} would be removed"
+      continue
+    fi
+    kubectl config delete-context "${ctx}" >/dev/null 2>&1 || true
+    kubectl config delete-cluster "${ctx}" >/dev/null 2>&1 || true
+    kubectl config unset "users.${ctx}" >/dev/null 2>&1 || true
+    note "removed kubeconfig entries for ${CLUSTER_NAME}"
+  done <<EOF
+$(kubectl config get-contexts -o name 2>/dev/null || true)
+EOF
+  return 0
+}
+
+# ------------------------------------------------------------ ECR repositories
+# `tofu destroy` cannot delete an ECR repository that still holds images, and the
+# destroy fails with exit 1 when one does. The lab's repositories hold the
+# digest-pinned images the manifests reference, and the owner decided they are to be
+# deleted with the stack. So this step empties, in this stack's state only, every
+# repository it manages, and nothing else in the account. The preview prints the
+# repository names and counts, never digests.
+#
+# Images are deleted in one batch, so a repository with more than 100 images stops
+# the run and is left for a person to clear by hand.
+empty_state_ecr_repositories() {
+  local repos repo count ids failed
+  repos="$(state_resource_names aws_ecr_repository)" \
+    || die 'cannot read the OpenTofu state; refusing to empty ECR repositories'
+  if [ -z "${repos}" ]; then
+    log 'no ECR repositories in the OpenTofu state'
+    return 0
+  fi
+  log 'ECR repositories in the OpenTofu state'
+  while IFS= read -r repo; do
+    [ -n "${repo}" ] || continue
+    ids="$(aws_ ecr list-images --repository-name "${repo}" \
+      --query 'imageIds[]' --output json)" \
+      || die "list-images failed for ${repo}; nothing was deleted from it"
+    count="$(printf '%s' "${ids}" | python3 -c 'import json, sys; print(len(json.load(sys.stdin)))')" \
+      || die "could not count images in ${repo}"
+    note "${repo}: ${count} image(s)"
+    [ "${count}" = "0" ] && continue
+    if [ "${APPLY}" = "0" ]; then
+      note 'preview: images not deleted'
+      continue
+    fi
+    if [ "${count}" -gt 100 ]; then
+      die "${repo} holds more than 100 images; clear it by hand with batch-delete-image, then re-run"
+    fi
+    # A per-image failure comes back in `failures` with a zero exit status, so the
+    # exit status alone would report a repository that still holds images as empty.
+    failed="$(aws_ ecr batch-delete-image --repository-name "${repo}" --image-ids "${ids}" \
+      --query 'length(failures)' --output text)" \
+      || die "batch-delete-image failed for ${repo}"
+    [ "${failed}" = "0" ] || die "${failed} image(s) could not be deleted from ${repo}"
+    note "deleted ${count} image(s) from ${repo}"
+  done <<EOF
+${repos}
+EOF
+}
+
 # --------------------------------------------------------------------- destroy
 destroy_via_tofu() {
   require_tool tofu
@@ -428,6 +617,7 @@ destroy_via_tofu() {
   cp "${TFVARS}" "${TMP_DIR}/destroy.tfvars"
 
   log "tofu destroy in ${TF_DIR} (region ${AWS_REGION})"
+  empty_state_ecr_repositories
   if [ "${APPLY}" = "0" ]; then
     note 'preview: destroy not run, and no -destroy plan either, because a plan initialises the root and writes a provider cache before you have agreed to anything'
     return 0
@@ -511,7 +701,7 @@ for a in json.load(sys.stdin).get("Addresses", []):
   printf '%s\n' '============================================================='
 
   printf '\n  Application load balancers for this cluster (bill hourly):\n'
-  found="$(cluster_albs)"
+  found="$(cluster_albs)" || die 'could not list load balancers for the summary'
   if [ -z "${found}" ]; then
     printf '    none\n'
   else
@@ -637,7 +827,7 @@ print_plan() {
       provider='OpenTofu or other'
     fi
   fi
-  state_cluster="$(tofu_state_cluster)"
+  state_cluster="$(tofu_state_cluster)" || die 'cannot read the OpenTofu state; nothing was deleted'
 
   printf '\n%s\n' 'About to tear down:'
   printf '  region          %s\n' "${AWS_REGION}"
@@ -695,7 +885,7 @@ main() {
 
   # See "Provenance": a Tofu stack describing a different cluster must not be
   # destroyed by accident.
-  state_cluster="$(tofu_state_cluster)"
+  state_cluster="$(tofu_state_cluster)" || die 'cannot read the OpenTofu state; nothing was deleted'
   if [ -n "${state_cluster}" ] && [ "${state_cluster}" != "${CLUSTER_NAME}" ] \
      && [ "${ALLOW_NON_ADOPTED_DESTROY:-no}" != "yes" ]; then
     die "envs/lab state describes '${state_cluster}', not '${CLUSTER_NAME}'. A destroy there would delete a different stack. Set CLUSTER_NAME to the cluster you mean, or ALLOW_NON_ADOPTED_DESTROY=yes to destroy the Tofu stack on its own."
@@ -708,6 +898,7 @@ main() {
     delete_ingresses
   fi
   wait_for_zero_albs
+  delete_orphan_target_groups
 
   # 3: the cluster.
   local destroy_rc=0
@@ -720,6 +911,12 @@ main() {
       destroy_via_tofu || destroy_rc=1
       ;;
   esac
+
+  # The kubeconfig entries point at a cluster that no longer exists. Pruning them
+  # only after a clean destroy keeps them available for a re-run.
+  if [ "${destroy_rc}" -eq 0 ]; then
+    prune_kubeconfig
+  fi
 
   # 4: leftovers. Run even when the destroy failed, because the summary is what
   # says why.

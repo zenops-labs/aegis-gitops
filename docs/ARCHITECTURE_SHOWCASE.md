@@ -103,7 +103,7 @@ Notes on the diagram, because a picture compresses away the parts that matter:
 | Node disk | 20 GiB gp3 each | same |
 | Launch template | `lab-aegis-nodes-7a70cfdd90c87d33be817474bc` | same |
 | Instance metadata | `HttpTokens=required`, hop limit `1`, endpoint `enabled` | `aws ec2 describe-instances` on all three |
-| Instance security groups | the EKS cluster group only (`sg-03837fa5a3c939e81`) | same |
+| Instance security groups | the EKS cluster group only (the ID is not recorded in this repository) | same |
 | NetworkPolicy enforcement | `vpc-cni` add-on `v1.22.4-eksbuild.14`, `enableNetworkPolicy=true`; enforced by the `aws-eks-nodeagent` container (`aws-network-policy-agent:v1.4.0-eksbuild.4`) in `aws-node` | `aws eks describe-addon`; `kubectl -n kube-system get ds aws-node`; `tools/verify-network-policy.sh` for the packet result |
 | Pods allocatable per node | **11** | `kubectl get nodes -o wide` |
 | Pods running, all namespaces | **28** of 33 slots | `kubectl get pods -A` |

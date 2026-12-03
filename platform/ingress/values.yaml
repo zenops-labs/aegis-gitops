@@ -81,7 +81,11 @@ replicaCount: 1
 # cluster, so neither of these can be discovered. Change both when this release
 # is applied to another cluster.
 region: ap-southeast-2
-vpcId: vpc-077337fc53d932c8a
+# Not committed: this is the VPC of the account the release is applied to. Read it
+# with `aws eks describe-cluster --name <cluster> --query cluster.resourcesVpcConfig.vpcId`
+# and set it before syncing. The placeholder is deliberately not a valid ID, so an
+# unset value fails at the controller, not silently in a different VPC.
+vpcId: REPLACE_WITH_VPC_ID
 
 clusterName: lab-aegis
 
