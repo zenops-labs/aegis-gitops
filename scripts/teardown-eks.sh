@@ -62,6 +62,10 @@
 #      has not hung: it is waiting for a load balancer nobody deleted. This is
 #      the number one cause.
 #   3. The cluster, by the path the provenance check selected.
+#   2b. Unattached target groups tagged for this cluster. The controller usually
+#      removes these with the ALB; a rolled-back Ingress can leave one behind.
+#   3b. After a clean destroy, the kubeconfig context, cluster and user entries for
+#      CLUSTER_NAME are removed. A re-run after a failed destroy keeps them.
 #   4. Leftovers: NAT gateways, Elastic IPs, load balancers, EKS clusters, worker
 #      instances. NAT gateways bill hourly whether or not they route anything,
 #      and an Elastic IP not attached to a running NAT gateway bills hourly too.
@@ -412,6 +416,81 @@ delete_vpc_by_tag() {
   fi
 }
 
+# ------------------------------------------------------------ target groups
+# The controller normally deletes an ALB's target groups together with the ALB. A
+# target group from a rolled-back Ingress can outlive it. An unattached target
+# group holds no ENI and bills nothing, so this is tidiness: it stops a stale
+# group naming the cluster from showing up in the console. Only groups tagged for
+# CLUSTER_NAME are touched.
+delete_orphan_target_groups() {
+  local arns owned tg
+  arns="$(aws_ elbv2 describe-target-groups \
+    --query 'TargetGroups[?length(LoadBalancerArns)==`0`].TargetGroupArn' \
+    --output text 2>/dev/null || true)"
+  case "${arns}" in ''|'None') log 'no unattached target groups'; return 0 ;; esac
+
+  # describe-tags takes at most 20 ARNs per call. A lab holds far fewer than that;
+  # more than 20 would be reported here rather than silently skipped.
+  if [ "$(printf '%s\n' ${arns} | wc -l | tr -d ' ')" -gt 20 ]; then
+    die 'more than 20 unattached target groups; list them by hand, this step does not page'
+  fi
+  owned="$(aws_ elbv2 describe-tags --resource-arns ${arns} --output json 2>/dev/null \
+    | CN="${CLUSTER_NAME}" python3 -c 'import json, os, sys
+for group in json.load(sys.stdin).get("TagDescriptions", []):
+    tags = {t["Key"]: t["Value"] for t in group.get("Tags", [])}
+    if tags.get("elbv2.k8s.aws/cluster") == os.environ["CN"]:
+        print(group["ResourceArn"])' 2>/dev/null || true)"
+
+  if [ -z "${owned}" ]; then
+    log "no unattached target groups tagged for ${CLUSTER_NAME}"
+    return 0
+  fi
+  log "unattached target groups tagged for ${CLUSTER_NAME}:"
+  while IFS= read -r tg; do
+    [ -n "${tg}" ] || continue
+    note "${tg##*:targetgroup/}"
+    if [ "${APPLY}" = "1" ]; then
+      aws_ elbv2 delete-target-group --target-group-arn "${tg}" >/dev/null 2>&1 \
+        || note 'delete-target-group failed; it may already be gone'
+    fi
+  done <<EOF
+${owned}
+EOF
+  [ "${APPLY}" = "0" ] && note 'preview: not deleted'
+  return 0
+}
+
+# ------------------------------------------------------------ kubeconfig
+# `aws eks update-kubeconfig` names the context, cluster and user with the cluster
+# ARN, so the match is on the "/cluster/<name>" suffix and never on a substring. A
+# context for a different cluster, even in this region, is left alone. Output
+# prints the name, never the ARN, because the ARN carries the account ID.
+prune_kubeconfig() {
+  if ! kubectl_present; then
+    note 'kubectl is not installed; no kubeconfig to prune'
+    return 0
+  fi
+  local ctx
+  while IFS= read -r ctx; do
+    [ -n "${ctx}" ] || continue
+    case "${ctx}" in
+      */cluster/"${CLUSTER_NAME}") ;;
+      *) continue ;;
+    esac
+    if [ "${APPLY}" = "0" ]; then
+      note "preview: kubeconfig entries for ${CLUSTER_NAME} would be removed"
+      continue
+    fi
+    kubectl config delete-context "${ctx}" >/dev/null 2>&1 || true
+    kubectl config delete-cluster "${ctx}" >/dev/null 2>&1 || true
+    kubectl config unset "users.${ctx}" >/dev/null 2>&1 || true
+    note "removed kubeconfig entries for ${CLUSTER_NAME}"
+  done <<EOF
+$(kubectl config get-contexts -o name 2>/dev/null || true)
+EOF
+  return 0
+}
+
 # --------------------------------------------------------------------- destroy
 destroy_via_tofu() {
   require_tool tofu
@@ -708,6 +787,7 @@ main() {
     delete_ingresses
   fi
   wait_for_zero_albs
+  delete_orphan_target_groups
 
   # 3: the cluster.
   local destroy_rc=0
@@ -720,6 +800,12 @@ main() {
       destroy_via_tofu || destroy_rc=1
       ;;
   esac
+
+  # The kubeconfig entries point at a cluster that no longer exists. Pruning them
+  # only after a clean destroy keeps them available for a re-run.
+  if [ "${destroy_rc}" -eq 0 ]; then
+    prune_kubeconfig
+  fi
 
   # 4: leftovers. Run even when the destroy failed, because the summary is what
   # says why.
