@@ -245,21 +245,34 @@ vpc_id() {
 # resource for an ALB whose own describe-tags already listed the tag. A tag
 # filter there could therefore report zero ALBs and let the destroy proceed while
 # the load balancer still held the subnets.
+#
+# FAILS CLOSED. An AWS error is not "no ALBs". The first version of this function
+# hid errors with `2>/dev/null || true`, so one failed call read as zero load
+# balancers and the destroy ran into a subnet still held by a live ALB. Errors
+# now reach stderr and stop the run under `set -e`, which is the point.
+#
+# Every failure is returned explicitly. Bash 3.2, which macOS ships, does not
+# reliably propagate `set -e` out of a function that runs inside `$(...)`, so
+# relying on errexit here let a failed AWS call read as "no ALBs" in the first
+# version of this function.
 albs() {
-  local arns
+  local arns tags_json
   arns="$(aws_ elbv2 describe-load-balancers \
-    --query 'LoadBalancers[?Type==`application`].LoadBalancerArn' --output text 2>/dev/null || true)"
+    --query 'LoadBalancers[?Type==`application`].LoadBalancerArn' --output text)" \
+    || { printf 'error: describe-load-balancers failed\n' >&2; return 1; }
   case "${arns}" in ''|'None') return 0 ;; esac
   # shellcheck disable=SC2086 # the ARN list is newline separated on purpose
-  aws_ elbv2 describe-tags --resource-arns ${arns} --output json 2>/dev/null \
-    | python3 -c 'import json, sys
+  tags_json="$(aws_ elbv2 describe-tags --resource-arns ${arns} --output json)" \
+    || { printf 'error: describe-tags failed\n' >&2; return 1; }
+  printf '%s' "${tags_json}" | python3 -c 'import json, sys
 for group in json.load(sys.stdin).get("TagDescriptions", []):
     tags = {t["Key"]: t["Value"] for t in group.get("Tags", [])}
     # The load balancer NAME is "app/<name>/<id>"; the last segment is the
     # opaque id, and printing it as the name is how a report about an ALB ends
     # up naming something that cannot be found in the console.
     name = group.get("ResourceArn", "").rsplit("/")[-2]
-    print("%s|%s" % (name, tags.get("elbv2.k8s.aws/cluster", "")))' 2>/dev/null || true
+    print("%s|%s" % (name, tags.get("elbv2.k8s.aws/cluster", "")))' \
+    || { printf 'error: could not parse load balancer tags\n' >&2; return 1; }
 }
 
 # ALBs that belong to CLUSTER_NAME. Two tests, because neither is complete on its
@@ -267,7 +280,10 @@ for group in json.load(sys.stdin).get("TagDescriptions", []):
 # name is "<cluster>-<hash>" but is truncated at 32 characters. An ALB tagged for
 # a DIFFERENT cluster is never reported as this cluster's leftover.
 cluster_albs() {
-  local name tag
+  local name tag listing
+  # Captured first, so a failure in albs() stops the run here. Inside a heredoc
+  # the substitution would not trigger `set -e`.
+  listing="$(albs)" || return 1
   while IFS='|' read -r name tag; do
     [ -n "${name}" ] || continue
     if [ "${tag}" = "${CLUSTER_NAME}" ]; then
@@ -278,7 +294,7 @@ cluster_albs() {
       esac
     fi
   done <<EOF
-$(albs)
+${listing}
 EOF
 }
 
@@ -344,7 +360,7 @@ wait_for_zero_albs() {
   local deadline now remaining found count
   deadline=$(( $(date +%s) + POLL_TIMEOUT_S ))
   while :; do
-    found="$(cluster_albs)"
+    found="$(cluster_albs)" || die 'could not list load balancers; refusing to report zero ALBs'
     count="$(printf '%s' "${found}" | grep -c . || true)"
     [ "${count}" = "0" ] && break
     now="$(date +%s)"
@@ -590,7 +606,7 @@ for a in json.load(sys.stdin).get("Addresses", []):
   printf '%s\n' '============================================================='
 
   printf '\n  Application load balancers for this cluster (bill hourly):\n'
-  found="$(cluster_albs)"
+  found="$(cluster_albs)" || die 'could not list load balancers for the summary'
   if [ -z "${found}" ]; then
     printf '    none\n'
   else
