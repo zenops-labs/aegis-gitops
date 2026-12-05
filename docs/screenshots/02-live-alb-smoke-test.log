@@ -4,7 +4,7 @@
 token minted in memory (688 characters, value not shown)
 
 ==> discovering the ALB and its host from ingress aegis-dev/aegis-api
-      alb:  k8s-aegisdev-aegisapi-b46f9b1454-416596192.ap-southeast-2.elb.amazonaws.com
+      alb:  <ALB_HOSTNAME>
       host: aegis-dev.aegis.invalid
 PASS  healthz (HTTP 200)
 PASS  readyz (HTTP 200)
